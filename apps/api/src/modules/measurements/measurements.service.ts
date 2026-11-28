@@ -1,0 +1,224 @@
+import {
+  Injectable,
+  NotFoundException,
+  ConflictException,
+  Logger,
+} from '@nestjs/common';
+import { DatabaseService } from '../../database/database.service';
+import { CalculationsService } from '../calculations/calculations.service';
+import { MeasurementSign } from '@epc-billflow/shared';
+import Decimal from 'decimal.js';
+
+export interface CreateMeasurementDto {
+  sign: MeasurementSign | number;
+  description?: string;
+  chainageOrLocation?: string;
+  numberUnits?: number;
+  length?: number;
+  width?: number;
+  heightOrDepth?: number;
+  formulaTemplate?: string;
+}
+
+export interface UpdateMeasurementDto extends Partial<CreateMeasurementDto> {
+  rowVersion: number;
+}
+
+@Injectable()
+export class MeasurementsService {
+  private readonly logger = new Logger(MeasurementsService.name);
+
+  constructor(
+    private readonly databaseService: DatabaseService,
+    private readonly calculationsService: CalculationsService
+  ) {}
+
+  /**
+   * Creates a new row-level measurement book entry and updates the parent bill_item's totals.
+   */
+  async createMeasurement(billItemId: string, dto: CreateMeasurementDto, user: { userId: string }) {
+    const calcQty = this.calculationsService.calculateMeasurementQuantity({
+      sign: dto.sign ?? 1,
+      numberUnits: dto.numberUnits ?? 1,
+      length: dto.length,
+      width: dto.width,
+      heightOrDepth: dto.heightOrDepth,
+    });
+
+    return this.databaseService.withTransaction(async (client) => {
+      // 1. Verify bill_item exists
+      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1 FOR UPDATE`, [
+        billItemId,
+      ]);
+      if (itemRes.rows.length === 0) {
+        throw new NotFoundException(`Bill item ${billItemId} not found`);
+      }
+      const item = itemRes.rows[0];
+
+      // 2. Insert measurement row with row_version = 1
+      const measRes = await client.query(
+        `INSERT INTO measurements (
+          bill_item_id, sign, description, chainage_or_location,
+          number_units, length, width, height_or_depth, calculated_qty,
+          formula_template, row_version, created_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11)
+        RETURNING *`,
+        [
+          billItemId,
+          dto.sign ?? 1,
+          dto.description || null,
+          dto.chainageOrLocation || null,
+          dto.numberUnits ?? 1,
+          dto.length || null,
+          dto.width || null,
+          dto.heightOrDepth || null,
+          calcQty.toFixed(4),
+          dto.formulaTemplate || null,
+          user.userId,
+        ]
+      );
+      const measurement = measRes.rows[0];
+
+      // 3. Re-aggregate parent bill item
+      await this.recalculateBillItemTotals(client, billItemId, item.certified_rate, item.previous_qty);
+
+      return measurement;
+    });
+  }
+
+  /**
+   * Updates measurement with optimistic concurrency lock check (row_version)
+   */
+  async updateMeasurement(
+    measId: string,
+    dto: UpdateMeasurementDto,
+    user: { userId: string }
+  ) {
+    return this.databaseService.withTransaction(async (client) => {
+      // 1. Check existing measurement and optimistic version
+      const existingRes = await client.query(
+        `SELECT * FROM measurements WHERE id = $1 FOR UPDATE`,
+        [measId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new NotFoundException(`Measurement with ID ${measId} not found`);
+      }
+      const existing = existingRes.rows[0];
+
+      // Optimistic locking check per SRS Section 9.2
+      if (Number(existing.row_version) !== Number(dto.rowVersion)) {
+        throw new ConflictException(
+          `Concurrent update conflict on measurement ${measId}: Database version is ${existing.row_version}, your version is ${dto.rowVersion}. Please refresh.`
+        );
+      }
+
+      const sign = dto.sign !== undefined ? dto.sign : existing.sign;
+      const numUnits = dto.numberUnits !== undefined ? dto.numberUnits : existing.number_units;
+      const length = dto.length !== undefined ? dto.length : existing.length;
+      const width = dto.width !== undefined ? dto.width : existing.width;
+      const height = dto.heightOrDepth !== undefined ? dto.heightOrDepth : existing.height_or_depth;
+
+      const calcQty = this.calculationsService.calculateMeasurementQuantity({
+        sign,
+        numberUnits: numUnits,
+        length,
+        width,
+        heightOrDepth: height,
+      });
+
+      const nextVersion = existing.row_version + 1;
+
+      // 2. Update measurement
+      const updateRes = await client.query(
+        `UPDATE measurements
+         SET sign = $1, description = $2, chainage_or_location = $3,
+             number_units = $4, length = $5, width = $6, height_or_depth = $7,
+             calculated_qty = $8, formula_template = $9, row_version = $10
+         WHERE id = $11
+         RETURNING *`,
+        [
+          sign,
+          dto.description !== undefined ? dto.description : existing.description,
+          dto.chainageOrLocation !== undefined ? dto.chainageOrLocation : existing.chainage_or_location,
+          numUnits,
+          length,
+          width,
+          height,
+          calcQty.toFixed(4),
+          dto.formulaTemplate !== undefined ? dto.formulaTemplate : existing.formula_template,
+          nextVersion,
+          measId,
+        ]
+      );
+      const updatedMeasurement = updateRes.rows[0];
+
+      // 3. Re-aggregate parent bill item
+      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1`, [
+        existing.bill_item_id,
+      ]);
+      const item = itemRes.rows[0];
+      await this.recalculateBillItemTotals(client, item.id, item.certified_rate, item.previous_qty);
+
+      return updatedMeasurement;
+    });
+  }
+
+  /**
+   * Deletes a measurement and re-aggregates the parent item's totals
+   */
+  async deleteMeasurement(measId: string, rowVersion: number) {
+    return this.databaseService.withTransaction(async (client) => {
+      const existingRes = await client.query(
+        `SELECT * FROM measurements WHERE id = $1 FOR UPDATE`,
+        [measId]
+      );
+      if (existingRes.rows.length === 0) {
+        throw new NotFoundException(`Measurement with ID ${measId} not found`);
+      }
+      const existing = existingRes.rows[0];
+
+      if (Number(existing.row_version) !== Number(rowVersion)) {
+        throw new ConflictException(
+          `Concurrent update conflict on measurement ${measId}: Database version is ${existing.row_version}, your version is ${rowVersion}.`
+        );
+      }
+
+      await client.query(`DELETE FROM measurements WHERE id = $1`, [measId]);
+
+      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1`, [
+        existing.bill_item_id,
+      ]);
+      const item = itemRes.rows[0];
+      await this.recalculateBillItemTotals(client, item.id, item.certified_rate, item.previous_qty);
+
+      return { success: true, deletedId: measId };
+    });
+  }
+
+  private async recalculateBillItemTotals(
+    client: any,
+    billItemId: string,
+    certifiedRateStr: string,
+    previousQtyStr: string
+  ) {
+    const sumRes = await client.query(
+      `SELECT COALESCE(SUM(calculated_qty), 0) as current_qty
+       FROM measurements
+       WHERE bill_item_id = $1`,
+      [billItemId]
+    );
+
+    const currentQty = new Decimal(sumRes.rows[0].current_qty);
+    const previousQty = new Decimal(previousQtyStr || 0);
+    const cumulativeQty = previousQty.plus(currentQty);
+    const certifiedRate = new Decimal(certifiedRateStr || 0);
+    const currentAmount = currentQty.mul(certifiedRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+
+    await client.query(
+      `UPDATE bill_items
+       SET current_qty = $1, cumulative_qty = $2, current_amount = $3
+       WHERE id = $4`,
+      [currentQty.toFixed(4), cumulativeQty.toFixed(4), currentAmount.toFixed(2), billItemId]
+    );
+  }
+}

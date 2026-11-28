@@ -1,0 +1,19 @@
+{
+  "name": "epc-billflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Government EPC Billing, Verification & Approval Management System",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "dev:api": "pnpm --filter @epc-billflow/api run start:dev",
+    "dev:web": "pnpm --filter @epc-billflow/web run dev",
+    "test": "pnpm -r run test",
+    "test:unit": "pnpm --filter @epc-billflow/api run test:unit",
+    "lint": "pnpm -r run lint",
+    "typecheck": "pnpm -r exec tsc --noEmit"
+  },
+  "packageManager": "pnpm@11.20.0",
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

@@ -1,0 +1,58 @@
+import {
+  Controller,
+  Post,
+  Get,
+  Param,
+  Body,
+  UseGuards,
+  UseInterceptors,
+  UploadedFile,
+  BadRequestException,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { DocumentsService } from './documents.service';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { TokenPayload } from '../auth/auth.service';
+import { UploadFile } from '../../types/declarations';
+
+@Controller('documents')
+@UseGuards(JwtAuthGuard)
+export class DocumentsController {
+  constructor(private readonly documentsService: DocumentsService) {}
+
+  @Post('upload')
+  @UseInterceptors(FileInterceptor('file'))
+  async uploadFile(
+    @Body('billId') billId: string,
+    @Body('revisionId') revisionId: string,
+    @Body('documentType') documentType: string,
+    @UploadedFile() file?: UploadFile,
+    @CurrentUser() user?: TokenPayload
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('File is required');
+    }
+    if (!billId || !documentType) {
+      throw new BadRequestException('billId and documentType are required');
+    }
+    return this.documentsService.uploadDocument(
+      billId,
+      revisionId || null,
+      documentType,
+      file,
+      user!
+    );
+  }
+
+  @Get(':id/signed-url')
+  async getSignedUrl(@Param('id') documentId: string) {
+    const url = await this.documentsService.getSignedDownloadUrl(documentId);
+    return { downloadUrl: url, expiresInSeconds: 300 };
+  }
+
+  @Get('bill/:billId')
+  async listForBill(@Param('billId') billId: string) {
+    return this.documentsService.listDocumentsForBill(billId);
+  }
+}

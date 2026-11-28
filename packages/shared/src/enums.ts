@@ -1,0 +1,92 @@
+/**
+ * EPC BillFlow Core Domain Enums
+ * Per SRS v2.0 Section 1.4, 2.1, 4.1, 9.2
+ */
+
+export enum BillStatus {
+  DRAFT = 'DRAFT',
+  SUBMITTED = 'SUBMITTED',
+  UNDER_REVIEW = 'UNDER_REVIEW',
+  RETURNED = 'RETURNED',
+  RESUBMITTED = 'RESUBMITTED',
+  APPROVED = 'APPROVED',
+  READY_FOR_SUBMISSION = 'READY_FOR_SUBMISSION',
+  SUBMITTED_TO_DEPARTMENT = 'SUBMITTED_TO_DEPARTMENT',
+  PAYMENT_PENDING = 'PAYMENT_PENDING',
+  PARTIALLY_PAID = 'PARTIALLY_PAID',
+  PAID = 'PAID',
+  REJECTED = 'REJECTED',
+  CANCELLED = 'CANCELLED',
+}
+
+export enum BillType {
+  RA = 'RA',
+  FINAL = 'FINAL',
+  ADVANCE = 'ADVANCE',
+  SUPPLEMENTARY = 'SUPPLEMENTARY',
+  EXTRA_ITEM = 'EXTRA_ITEM',
+}
+
+export enum MeasurementSign {
+  ADD = 1,
+  DEDUCT = -1,
+}
+
+export enum DeductionEntryCategory {
+  ADDITION = 'ADDITION',
+  DEDUCTION = 'DEDUCTION',
+  RECOVERY = 'RECOVERY',
+}
+
+export enum DeductionBaseSource {
+  WORK_VALUE = 'WORK_VALUE',
+  PRE_GST_GROSS = 'PRE_GST_GROSS',
+  POST_GST_GROSS = 'POST_GST_GROSS',
+  FIXED = 'FIXED',
+}
+
+export enum DeductionCalcMethod {
+  PERCENTAGE = 'PERCENTAGE',
+  FIXED = 'FIXED',
+  FORMULA = 'FORMULA',
+}
+
+export enum ReviewCommentTargetType {
+  BILL = 'BILL',
+  BOQ_ITEM = 'BOQ_ITEM',
+  MEASUREMENT = 'MEASUREMENT',
+  DOCUMENT = 'DOCUMENT',
+}
+
+export enum ReviewCommentStatus {
+  OPEN = 'OPEN',
+  RESOLVED = 'RESOLVED',
+}
+
+export enum UserRole {
+  SYSTEM_ADMIN = 'SYSTEM_ADMIN',
+  COMPANY_ADMIN = 'COMPANY_ADMIN',
+  PROJECT_MANAGER = 'PROJECT_MANAGER',
+  SITE_ENGINEER = 'SITE_ENGINEER',
+  SITE_SUPERVISOR = 'SITE_SUPERVISOR',
+  ACCOUNTS_EXECUTIVE = 'ACCOUNTS_EXECUTIVE',
+  HQ_APPROVER = 'HQ_APPROVER',
+  MANAGEMENT = 'MANAGEMENT',
+  AUDITOR = 'AUDITOR',
+}
+
+export enum ProjectStatus {
+  PLANNING = 'PLANNING',
+  ACTIVE = 'ACTIVE',
+  ON_HOLD = 'ON_HOLD',
+  COMPLETED = 'COMPLETED',
+  CLOSED = 'CLOSED',
+}
+
+export enum DocumentVerificationStatus {
+  PENDING = 'PENDING',
+  VERIFIED = 'VERIFIED',
+  INVALID = 'INVALID',
+  MISSING = 'MISSING',
+  REQUIRES_REPLACEMENT = 'REQUIRES_REPLACEMENT',
+}
