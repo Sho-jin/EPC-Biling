@@ -16,7 +16,7 @@ set -a && source ~/epc-billflow/.env && set +a
 
 ```bash
 # Create a throw‑away DB called temp_restore_db inside the Postgres container
-docker exec epc_postgres createdb -U "$POSTGRES_USER" -e PGPASSWORD="$POSTGRES_PASSWORD" temp_restore_db
+docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" epc_postgres createdb -U "$POSTGRES_USER" temp_restore_db
 ```
 
 ### 1.2 Restore a backup into the temporary DB
@@ -60,7 +60,7 @@ docker compose -f infra/docker-compose.yml stop api
 
 ```bash
 # Drop the existing production DB (use with extreme caution)
-docker exec epc_postgres dropdb -U "$POSTGRES_USER" -e PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_DB"
+docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" epc_postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
 
 # Re‑create it
 docker exec epc_postgres createdb -U "$POSTGRES_USER" -e PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_DB"
