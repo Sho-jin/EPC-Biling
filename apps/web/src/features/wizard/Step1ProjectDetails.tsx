@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { BillType } from '@epc-billflow/shared';
 import { WizardDraft } from '../../lib/idb';
 import { Building2, Calendar, Hash } from 'lucide-react';
+import { api } from '../../lib/api-client';
+import type { Project, Contract } from '../../lib/api-client';
 
 interface Step1Props {
   draft: WizardDraft;
@@ -9,12 +11,56 @@ interface Step1Props {
 }
 
 export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) => {
+  // State for projects and contracts
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [contracts, setContracts] = useState<Contract[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [loadingContracts, setLoadingContracts] = useState(false);
+  const [errorProjects, setErrorProjects] = useState<string | null>(null);
+  const [errorContracts, setErrorContracts] = useState<string | null>(null);
+
+  // Load projects on mount
+  useEffect(() => {
+    setLoadingProjects(true);
+    api
+      .getProjects()
+      .then((data) => {
+        setProjects(data);
+        setErrorProjects(null);
+      })
+      .catch(() => {
+        setErrorProjects('Failed to load projects');
+        setProjects([]);
+      })
+      .finally(() => setLoadingProjects(false));
+  }, []);
+
+  // Load contracts when a project is selected
+  useEffect(() => {
+    if (!draft.projectId) {
+      setContracts([]);
+      return;
+    }
+    setLoadingContracts(true);
+    api
+      .getContracts(draft.projectId)
+      .then((data) => {
+        setContracts(data);
+        setErrorContracts(null);
+      })
+      .catch(() => {
+        setErrorContracts('Failed to load contracts');
+        setContracts([]);
+      })
+      .finally(() => setLoadingContracts(false));
+  }, [draft.projectId]);
+
   return (
     <div className="space-y-6">
       <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 flex items-start space-x-3">
         <Building2 className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
         <div>
-          <h4 className="text-sm font-semibold text-blue-900">Step 1: Project & Bill Identification</h4>
+          <h4 className="text-sm font-semibold text-blue-900">Step 1: Project &amp; Bill Identification</h4>
           <p className="text-xs text-blue-700 mt-0.5">
             Select contract scope and billing period. The backend assigns a concurrency-safe sequential bill number upon creation.
           </p>
@@ -26,13 +72,18 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
         <div>
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">Project Scope</label>
           <select
-            value={draft.projectId}
+            value={draft.projectId || ''}
             onChange={(e) => onChange({ projectId: e.target.value })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            disabled={loadingProjects}
           >
-            <option value="proj-mumbai-metro">Mumbai Metro Line 4 — Package C02 (MMRDA)</option>
-            <option value="proj-delhi-pwd">Delhi PWD — Elevated Flyover Corridor</option>
-            <option value="proj-nhai-highway">NHAI — 4-Lane Highway Expansion (NH-48)</option>
+            <option value="">{loadingProjects ? 'Loading projects…' : 'Select a project'}</option>
+            {errorProjects && <option value="">⚠ {errorProjects}</option>}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -40,12 +91,18 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
         <div>
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">Contract Agreement</label>
           <select
-            value={draft.contractId}
+            value={draft.contractId || ''}
             onChange={(e) => onChange({ contractId: e.target.value })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            disabled={!draft.projectId || loadingContracts}
           >
-            <option value="cont-mmrda-2024-01">AGR-2024/MMRDA/CIVIL-04 (Value: ₹125.00 Cr)</option>
-            <option value="cont-pwd-2024-02">AGR-2024/PWD/FLY-09 (Value: ₹48.50 Cr)</option>
+            <option value="">{loadingContracts ? 'Loading contracts…' : 'Select a contract'}</option>
+            {errorContracts && <option value="">⚠ {errorContracts}</option>}
+            {contracts.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -54,7 +111,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">Bill Type</label>
           <select
             value={draft.billType}
-            onChange={(e) => onChange({ billType: e.target.value })}
+            onChange={(e) => onChange({ billType: e.target.value as any })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
           >
             <option value={BillType.RA}>Running Account (RA Bill)</option>
@@ -73,9 +130,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
           </label>
           <div className="bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono font-semibold text-slate-800 flex items-center justify-between">
             <span>{draft.billType}/001 (Auto-Locked)</span>
-            <span className="text-[10px] bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded font-sans">
-              FOR UPDATE Lock
-            </span>
+            <span className="text-[10px] bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded font-sans">FOR UPDATE Lock</span>
           </div>
         </div>
 

@@ -15,6 +15,7 @@ export type NavTab =
   | 'drafts'
   | 'returned'
   | 'approval_queue'
+  | 'revision_diff'
   | 'dashboard_site'
   | 'dashboard_hq'
   | 'dashboard_mgmt';
@@ -97,14 +98,14 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
             HQ Approval Queue
           </button>
           <button
-            onClick={() => onSelectTab('dashboard_hq')}
+            onClick={() => onSelectTab('revision_diff')}
             className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
-              currentTab === 'dashboard_hq' || currentTab === 'dashboard_site' || currentTab === 'dashboard_mgmt'
+              currentTab === 'revision_diff'
                 ? 'bg-blue-600 text-white'
                 : 'text-slate-300 hover:bg-slate-800'
             }`}
           >
-            Dashboards
+            Revision Diff
           </button>
         </nav>
 

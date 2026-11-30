@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { WizardDraft } from '../../lib/idb';
 import { Trash2, PlusCircle, MinusCircle, AlertCircle } from 'lucide-react';
 import { Button } from '../../components/ui/button';
+import { api } from '../../lib/api-client';
 
 interface Step3Props {
   draft: WizardDraft;
@@ -10,6 +11,7 @@ interface Step3Props {
 
 export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) => {
   const [activeItemIndex, setActiveItemIndex] = useState(0);
+  const [conflictError, setConflictError] = useState<string | null>(null);
 
   if (draft.selectedItems.length === 0) {
     return (
@@ -34,47 +36,65 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
     onChange({ selectedItems: updated });
   };
 
-  const addMeasurementRow = (sign: number = 1) => {
+  const addMeasurementRow = async (sign: number = 1) => {
     const newMeas = {
       id: `meas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      sign, // +1 (Add) or -1 (Deduct)
+      sign,
       description: sign === 1 ? 'Main Structure' : 'Opening / Void Deduction',
       chainageOrLocation: 'CH 0+000',
       numberUnits: 1,
       length: 10,
       width: 2,
       heightOrDepth: 1,
-      calculatedQty: sign * 20, // 1 * 10 * 2 * 1 = 20
+      calculatedQty: sign * 20,
       formulaTemplate: 'L*W*H',
       rowVersion: 1,
     };
 
-    const updated = [...draft.selectedItems];
-    updated[activeItemIndex] = {
-      ...currentItem,
-      measurements: [...currentItem.measurements, newMeas],
-    };
-    onChange({ selectedItems: updated });
+    try {
+      const saved = await api.postMeasurement(currentItem.boqItemId, newMeas);
+      const serverMeas = { ...newMeas, id: saved.id, rowVersion: saved.rowVersion };
+      const updated = [...draft.selectedItems];
+      updated[activeItemIndex] = {
+        ...currentItem,
+        measurements: [...currentItem.measurements, serverMeas],
+      };
+      onChange({ selectedItems: updated });
+    } catch (e: any) {
+      console.error('Failed to add measurement', e);
+      const updated = [...draft.selectedItems];
+      updated[activeItemIndex] = {
+        ...currentItem,
+        measurements: [...currentItem.measurements, newMeas],
+      };
+      onChange({ selectedItems: updated });
+    }
   };
 
-  const updateMeasurementRow = (measId: string, updates: any) => {
+  const updateMeasurementRow = async (measId: string, updates: any) => {
+    const merged = { ...currentItem.measurements.find((m) => m.id === measId), ...updates };
+    const num = merged.numberUnits ?? 1;
+    const l = merged.length ?? 1;
+    const w = merged.width ?? 1;
+    const h = merged.heightOrDepth ?? 1;
+    const rawQty = num * l * w * h;
+    merged.calculatedQty = Number((merged.sign * rawQty).toFixed(4));
+
+    try {
+      const saved = await api.patchMeasurement(currentItem.boqItemId, measId, merged);
+      merged.rowVersion = saved.rowVersion;
+    } catch (e: any) {
+      if (e.message && e.message.includes('409')) {
+        setConflictError('Conflict detected (409). Please reload measurements.');
+        return;
+      }
+      console.error('Failed to update measurement', e);
+    }
+
     const updated = [...draft.selectedItems];
-    const measList = currentItem.measurements.map((m) => {
-      if (m.id !== measId) return m;
-
-      const merged = { ...m, ...updates };
-      const num = merged.numberUnits ?? 1;
-      const l = merged.length ?? 1;
-      const w = merged.width ?? 1;
-      const h = merged.heightOrDepth ?? 1;
-      const rawQty = num * l * w * h;
-      merged.calculatedQty = Number((merged.sign * rawQty).toFixed(4));
-      return merged;
-    });
-
     updated[activeItemIndex] = {
       ...currentItem,
-      measurements: measList,
+      measurements: currentItem.measurements.map((m) => (m.id === measId ? merged : m)),
     };
     onChange({ selectedItems: updated });
   };
@@ -89,8 +109,8 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
   };
 
   const totalItemQty = currentItem.measurements.reduce((sum, m) => sum + m.calculatedQty, 0);
-  const certifiedRate = (currentItem.contractRate * (currentItem.partRatePct / 100));
-  const totalItemAmount = (totalItemQty * certifiedRate);
+  const certifiedRate = currentItem.contractRate * (currentItem.partRatePct / 100);
+  const totalItemAmount = totalItemQty * certifiedRate;
 
   return (
     <div className="space-y-4">
@@ -110,6 +130,17 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
           </button>
         ))}
       </div>
+
+      {/* Conflict alert */}
+      {conflictError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3 rounded-lg text-sm flex items-center space-x-2">
+          <AlertCircle className="h-4 w-4" />
+          <span>{conflictError}</span>
+          <Button size="sm" variant="outline" onClick={() => setConflictError(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
 
       {/* Active Item Overview Card */}
       <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
@@ -167,7 +198,6 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
               <span>Deduct Void (-1)</span>
             </Button>
           </div>
-
           <div className="text-xs text-slate-600">
             Certified Subtotal: <strong className="text-blue-700 font-bold text-sm">₹{totalItemAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong>
           </div>
@@ -193,7 +223,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
               {currentItem.measurements.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="text-center py-6 text-slate-400">
-                    No measurement lines entered. Click &ldquo;Add Entry (+1)&rdquo; or &ldquo;Deduct Void (-1)&rdquo; above.
+                    No measurement lines entered. Click “Add Entry (+1)” or “Deduct Void (-1)” above.
                   </td>
                 </tr>
               ) : (
