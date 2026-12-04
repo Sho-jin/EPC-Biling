@@ -8,8 +8,17 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   app.setGlobalPrefix('api/v1');
+
+  const allowedOrigins = (
+    process.env.CORS_ORIGIN ||
+    'https://epc-biling.sjindal3-be23.workers.dev,http://localhost:5173'
+  )
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
   app.enableCors({
-    origin: '*',
+    origin: allowedOrigins,
     credentials: true,
   });
 

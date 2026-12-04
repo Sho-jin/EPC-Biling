@@ -4,7 +4,9 @@ export interface ApiError {
   statusCode?: number;
 }
 
-const API_BASE = '/api/v1';
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? '/api/v1' : 'https://epc-biling.onrender.com/api/v1');
 
 // ---------- Auth response contracts ----------
 export interface LoginResponse {
