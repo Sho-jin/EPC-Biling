@@ -15,14 +15,18 @@ interface AuthContextType {
   user: UserProfile | null;
   role: UserRole | string;
   isAuthenticated: boolean;
+  isLoading: boolean;
   login: (emailOrMobile: string, pass: string) => Promise<void>;
   logout: () => Promise<void>;
-  switchRole: (newRole: UserRole | string) => void;
+  switchRole: (newRole: UserRole | string) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-// Demo users – used when backend is unreachable or for offline dev
+// Replace with your seeded backend demo password (or VITE_DEMO_PASSWORD)
+const DEMO_PASSWORD = import.meta.env.VITE_DEMO_PASSWORD || 'Password123!';
+
+// Demo users – used to bootstrap a real session or fall back offline
 const DEMO_USERS: Record<string, UserProfile> = {
   [UserRole.SITE_ENGINEER]: {
     id: '11111111-1111-1111-1111-111111111111',
@@ -48,35 +52,37 @@ const DEMO_USERS: Record<string, UserProfile> = {
 };
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Initialise from persisted demo user or default demo
   const [user, setUser] = useState<UserProfile | null>(() => {
     const saved = localStorage.getItem('epc_demo_user');
     return saved ? JSON.parse(saved) : DEMO_USERS[UserRole.SITE_ENGINEER];
   });
+  const [hasToken, setHasToken] = useState<boolean>(() => Boolean(ApiClient.getToken()));
+  const [isLoading, setIsLoading] = useState<boolean>(true);
 
   const role = user?.role || UserRole.SITE_ENGINEER;
-  const isAuthenticated = !!user;
+  // Only true when a real backend JWT exists
+  const isAuthenticated = Boolean(user && hasToken);
 
-  // Persist demo user on change
   useEffect(() => {
     if (user) {
       localStorage.setItem('epc_demo_user', JSON.stringify(user));
     }
   }, [user]);
 
-  // Login – real backend call; falls back to demo on network error
   const login = async (emailOrMobile: string, pass: string) => {
     try {
       const res = await api.login(emailOrMobile, pass);
       if (res.tokens?.accessToken) {
-        // Pass expiresIn if available to schedule automatic refresh
         ApiClient.setToken(res.tokens.accessToken, res.tokens.expiresIn);
+        setHasToken(true);
       }
       if (res.user) {
         setUser(res.user);
       }
     } catch (e) {
-      // Backend unreachable – use matching demo user if email matches
+      // Backend unreachable or invalid demo credentials – keep offline profile without token
+      ApiClient.setToken(null);
+      setHasToken(false);
       const demo = Object.values(DEMO_USERS).find(
         (u) => u.email.toLowerCase() === emailOrMobile.toLowerCase()
       );
@@ -84,34 +90,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Logout – clear token and user state
   const logout = async () => {
     try {
       await api.logout();
     } catch {}
     ApiClient.setToken(null);
+    setHasToken(false);
     setUser(null);
     localStorage.removeItem('epc_demo_user');
   };
 
-  // On mount, verify existing token via /auth/me
+  // On mount: validate existing JWT, or exchange the active demo email for a real JWT
   useEffect(() => {
-    if (ApiClient.getToken()) {
-      api
-        .me()
-        .then((res) => {
+    let active = true;
+
+    async function initAuth() {
+      const existingToken = ApiClient.getToken();
+      if (existingToken) {
+        try {
+          const res = await api.me();
+          if (!active) return;
           if (res.user) setUser(res.user);
-        })
-        .catch(() => {
-          // Token invalid or backend error – clear session
-          setUser(null);
+          setHasToken(true);
+        } catch {
+          if (!active) return;
           ApiClient.setToken(null);
-        });
+          setHasToken(false);
+        } finally {
+          if (active) setIsLoading(false);
+        }
+        return;
+      }
+
+      // No JWT yet – authenticate the current demo profile against Render
+      const targetEmail = user?.email || DEMO_USERS[UserRole.SITE_ENGINEER].email;
+      await login(targetEmail, DEMO_PASSWORD);
+      if (active) setIsLoading(false);
     }
+
+    initAuth();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Switch role – for demo UI only
-  const switchRole = (newRole: UserRole | string) => {
+  // Switch role – authenticate as the corresponding backend user so API calls stay authorized
+  const switchRole = async (newRole: UserRole | string) => {
     const target = DEMO_USERS[newRole as string] || {
       id: `mock-${newRole.toString().toLowerCase()}`,
       fullName: `User (${newRole})`,
@@ -120,10 +144,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       companyId: 'comp-001',
     };
     setUser(target);
+    await login(target.email, DEMO_PASSWORD);
   };
 
   return (
-    <AuthContext.Provider value={{ user, role, isAuthenticated, login, logout, switchRole }}>
+    <AuthContext.Provider
+      value={{ user, role, isAuthenticated, isLoading, login, logout, switchRole }}
+    >
       {children}
     </AuthContext.Provider>
   );
