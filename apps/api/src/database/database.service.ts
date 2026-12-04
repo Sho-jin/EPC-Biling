@@ -12,16 +12,22 @@ export class DatabaseService {
   public db: NodePgDatabase<typeof schema>;
 
   constructor() {
-    const connectionString =
+    const rawConnectionString =
       process.env.DATABASE_URL ||
       'postgresql://epc_user:epc_secure_password_2026@localhost:5432/epc_billflow';
 
+    const parsedUrl = new URL(rawConnectionString);
+    parsedUrl.searchParams.delete('sslmode');
+
+    const isLocal =
+      parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1';
+
     this.pool = new Pool({
-      connectionString,
+      connectionString: parsedUrl.toString(),
       max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
-      ssl: { rejectUnauthorized: false }
+      ssl: isLocal ? false : { rejectUnauthorized: false },
     });
 
     this.db = drizzle(this.pool, { schema });
