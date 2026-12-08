@@ -1,35 +1,54 @@
 import { describe, test, expect, vi, afterEach } from 'vitest';
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, cleanup } from '@testing-library/react';
 import { ApprovalQueueView } from '../ApprovalQueueView';
 import { SplitPaneReviewModal } from '../SplitPaneReviewModal';
 import { AuthProvider } from '../../../context/AuthContext';
-import { api } from '../../../lib/api-client';
 
-vi.mock('../../../lib/api-client', () => {
-  const actual = vi.importActual('../../../lib/api-client');
+vi.mock('../../../lib/api-client', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, any>;
   return {
     ...actual,
+    ApiClient: {
+      ...actual.ApiClient,
+      getToken: vi.fn(() => null),
+      setToken: vi.fn(),
+      refresh: vi.fn(),
+      onUnauthorized: vi.fn(() => () => {}),
+    },
     api: {
-      // No network calls needed for these components in tests
+      ...actual.api,
+      login: vi.fn().mockRejectedValue(new Error('Offline demo')),
+      logout: vi.fn().mockResolvedValue({}),
+      me: vi.fn().mockRejectedValue(new Error('Offline demo')),
+      getApprovalsQueue: vi.fn().mockResolvedValue([]),
+      getComments: vi.fn().mockResolvedValue([]),
+      postComment: vi.fn().mockResolvedValue({}),
     },
   };
 });
 
-// Helper to render with AuthProvider and override the demo user via localStorage
 const renderWithAuth = (ui: React.ReactElement, userId: string) => {
-  // Set demo user in localStorage before rendering
-  localStorage.setItem('epc_demo_user', JSON.stringify({
-    id: userId,
-    fullName: 'Test User',
-    email: 'test@example.com',
-    role: 'HQ_APPROVER',
-    companyId: 'comp-001',
-  }));
+  localStorage.setItem(
+    'epc_demo_user',
+    JSON.stringify({
+      id: userId,
+      fullName: 'Test User',
+      email: 'test@example.com',
+      role: 'HQ_APPROVER',
+      companyId: 'comp-001',
+    })
+  );
   return render(<AuthProvider>{ui}</AuthProvider>);
 };
 
 describe('ApprovalQueueView and SplitPaneReviewModal creator check', () => {
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    vi.clearAllMocks();
+  });
+
   test('Approve button disabled when current user is creator', async () => {
     const creatorId = 'user-creator-123';
     renderWithAuth(<ApprovalQueueView />, creatorId);

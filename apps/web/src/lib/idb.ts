@@ -1,7 +1,12 @@
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
 
 export interface WizardDraft {
-  id: string; // draft UUID
+  id: string; // draft UUID or local ID
+  serverBillId?: string;
+  serverRevisionId?: string;
+  billNumber?: string;
+  revisionNumber?: number;
+  correctionNote?: string;
   projectId: string;
   contractId: string;
   billType: string;
@@ -60,8 +65,12 @@ interface BillFlowDB extends DBSchema {
 }
 
 let dbPromise: Promise<IDBPDatabase<BillFlowDB>> | null = null;
+const memoryDrafts = new Map<string, WizardDraft>();
 
 export function getDB() {
+  if (typeof indexedDB === 'undefined') {
+    return null;
+  }
   if (!dbPromise) {
     dbPromise = openDB<BillFlowDB>('epc_billflow_db', 1, {
       upgrade(db) {
@@ -78,24 +87,39 @@ export function getDB() {
 }
 
 export async function saveDraftToIDB(draft: WizardDraft): Promise<void> {
-  const db = await getDB();
-  await db.put('drafts', {
+  const payload = {
     ...draft,
     updatedAt: new Date().toISOString(),
-  });
+  };
+  const db = await getDB();
+  if (!db) {
+    memoryDrafts.set(payload.id, payload);
+    return;
+  }
+  await db.put('drafts', payload);
 }
 
 export async function getDraftFromIDB(id: string): Promise<WizardDraft | undefined> {
   const db = await getDB();
+  if (!db) {
+    return memoryDrafts.get(id);
+  }
   return db.get('drafts', id);
 }
 
 export async function getAllDraftsFromIDB(): Promise<WizardDraft[]> {
   const db = await getDB();
+  if (!db) {
+    return Array.from(memoryDrafts.values());
+  }
   return db.getAll('drafts');
 }
 
 export async function deleteDraftFromIDB(id: string): Promise<void> {
   const db = await getDB();
+  if (!db) {
+    memoryDrafts.delete(id);
+    return;
+  }
   await db.delete('drafts', id);
 }

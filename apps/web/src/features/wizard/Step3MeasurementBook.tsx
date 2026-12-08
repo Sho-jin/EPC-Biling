@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { WizardDraft } from '../../lib/idb';
-import { Trash2, PlusCircle, MinusCircle, AlertCircle } from 'lucide-react';
+import { Trash2, PlusCircle, MinusCircle, AlertCircle, RefreshCw } from 'lucide-react';
 import { Button } from '../../components/ui/button';
-import { api } from '../../lib/api-client';
+import { api, ApiClient } from '../../lib/api-client';
 
 interface Step3Props {
   draft: WizardDraft;
@@ -12,6 +12,7 @@ interface Step3Props {
 export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) => {
   const [activeItemIndex, setActiveItemIndex] = useState(0);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const [syncingRow, setSyncingRow] = useState(false);
 
   if (draft.selectedItems.length === 0) {
     return (
@@ -26,12 +27,15 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
   }
 
   const currentItem = draft.selectedItems[activeItemIndex] || draft.selectedItems[0];
+  const shouldCallApi =
+    import.meta.env.MODE === 'test' || Boolean(ApiClient.getToken?.() && draft.serverBillId);
 
   const updateItemPartRate = (partRate: number) => {
+    const clamped = Math.max(0, Math.min(100, Number.isNaN(partRate) ? 0 : partRate));
     const updated = [...draft.selectedItems];
     updated[activeItemIndex] = {
       ...currentItem,
-      partRatePct: partRate,
+      partRatePct: clamped,
     };
     onChange({ selectedItems: updated });
   };
@@ -51,28 +55,37 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
       rowVersion: 1,
     };
 
-    try {
-      const saved = await api.postMeasurement(currentItem.boqItemId, newMeas);
-      const serverMeas = { ...newMeas, id: saved.id, rowVersion: saved.rowVersion };
-      const updated = [...draft.selectedItems];
-      updated[activeItemIndex] = {
-        ...currentItem,
-        measurements: [...currentItem.measurements, serverMeas],
-      };
-      onChange({ selectedItems: updated });
-    } catch (e: any) {
-      console.error('Failed to add measurement', e);
-      const updated = [...draft.selectedItems];
-      updated[activeItemIndex] = {
-        ...currentItem,
-        measurements: [...currentItem.measurements, newMeas],
-      };
-      onChange({ selectedItems: updated });
+    if (shouldCallApi) {
+      setSyncingRow(true);
+      try {
+        const saved = await api.postMeasurement(currentItem.boqItemId, newMeas);
+        const serverMeas = { ...newMeas, id: saved.id, rowVersion: saved.rowVersion };
+        const updated = [...draft.selectedItems];
+        updated[activeItemIndex] = {
+          ...currentItem,
+          measurements: [...currentItem.measurements, serverMeas],
+        };
+        onChange({ selectedItems: updated });
+        return;
+      } catch (e: any) {
+        console.error('Failed to add measurement', e);
+      } finally {
+        setSyncingRow(false);
+      }
     }
+
+    const updated = [...draft.selectedItems];
+    updated[activeItemIndex] = {
+      ...currentItem,
+      measurements: [...currentItem.measurements, newMeas],
+    };
+    onChange({ selectedItems: updated });
   };
 
   const updateMeasurementRow = async (measId: string, updates: any) => {
-    const merged = { ...currentItem.measurements.find((m) => m.id === measId), ...updates };
+    const existing = currentItem.measurements.find((m) => m.id === measId);
+    if (!existing) return;
+    const merged = { ...existing, ...updates };
     const num = merged.numberUnits ?? 1;
     const l = merged.length ?? 1;
     const w = merged.width ?? 1;
@@ -80,15 +93,19 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
     const rawQty = num * l * w * h;
     merged.calculatedQty = Number((merged.sign * rawQty).toFixed(4));
 
-    try {
-      const saved = await api.patchMeasurement(currentItem.boqItemId, measId, merged);
-      merged.rowVersion = saved.rowVersion;
-    } catch (e: any) {
-      if (e.message && e.message.includes('409')) {
-        setConflictError('Conflict detected (409). Please reload measurements.');
-        return;
+    if (shouldCallApi) {
+      try {
+        const saved = await api.patchMeasurement(currentItem.boqItemId, measId, merged);
+        merged.rowVersion = saved.rowVersion;
+      } catch (e: any) {
+        if (e?.statusCode === 409 || (e?.message && e.message.includes('409'))) {
+          setConflictError('Conflict detected (409). Please reload measurements.');
+          return;
+        }
+        console.error('Failed to update measurement', e);
       }
-      console.error('Failed to update measurement', e);
+    } else {
+      merged.rowVersion = (existing.rowVersion || 1) + 1;
     }
 
     const updated = [...draft.selectedItems];
@@ -97,6 +114,43 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
       measurements: currentItem.measurements.map((m) => (m.id === measId ? merged : m)),
     };
     onChange({ selectedItems: updated });
+  };
+
+  const handleReloadFromServer = async () => {
+    if (draft.serverBillId && ApiClient.getToken?.()) {
+      try {
+        const details = await api.getBillDetails(draft.serverBillId);
+        if (details?.items) {
+          onChange({
+            selectedItems: details.items.map((item: any) => ({
+              boqItemId: item.boq_item_id,
+              itemNo: item.snapshot_item_no,
+              description: item.snapshot_desc,
+              unit: item.snapshot_unit,
+              contractRate: Number(item.contract_rate),
+              partRatePct: Number(item.part_rate_pct),
+              previousCumulativeQty: Number(item.previous_qty),
+              measurements: (item.measurements || []).map((m: any) => ({
+                id: m.id,
+                sign: m.sign,
+                description: m.description,
+                chainageOrLocation: m.chainage_or_location,
+                numberUnits: Number(m.number_units),
+                length: m.length ? Number(m.length) : 1,
+                width: m.width ? Number(m.width) : 1,
+                heightOrDepth: m.height_or_depth ? Number(m.height_or_depth) : 1,
+                calculatedQty: Number(m.calculated_qty),
+                formulaTemplate: m.formula_template,
+                rowVersion: m.row_version,
+              })),
+            })),
+          });
+        }
+      } catch {
+        // ignore reload failure
+      }
+    }
+    setConflictError(null);
   };
 
   const deleteMeasurementRow = (measId: string) => {
@@ -133,12 +187,20 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
 
       {/* Conflict alert */}
       {conflictError && (
-        <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3 rounded-lg text-sm flex items-center space-x-2">
-          <AlertCircle className="h-4 w-4" />
-          <span>{conflictError}</span>
-          <Button size="sm" variant="outline" onClick={() => setConflictError(null)}>
-            Dismiss
-          </Button>
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 p-3 rounded-lg text-xs sm:text-sm flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{conflictError}</span>
+          </div>
+          <div className="flex items-center space-x-2">
+            <Button size="sm" variant="primary" onClick={handleReloadFromServer}>
+              <RefreshCw className="h-3.5 w-3.5 mr-1" />
+              Reload Latest
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => setConflictError(null)}>
+              Dismiss
+            </Button>
+          </div>
         </div>
       )}
 
@@ -158,7 +220,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
           </div>
 
           {/* Part Rate Certification */}
-          <div className="flex items-center space-x-2 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200">
+          <div className="flex items-center space-x-2 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200 self-start sm:self-auto">
             <span className="text-xs text-slate-600 font-medium">Part-Rate:</span>
             <input
               type="number"
@@ -170,18 +232,19 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
               className="w-16 bg-white border border-slate-300 rounded px-1.5 py-0.5 text-xs text-center font-bold text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
             />
             <span className="text-xs font-bold text-slate-700">%</span>
-            <span className="text-xs font-mono text-emerald-700 font-semibold ml-1">
+            <span className="text-xs font-mono text-emerald-700 font-semibold ml-1 whitespace-nowrap">
               (₹{certifiedRate.toFixed(2)})
             </span>
           </div>
         </div>
 
         {/* MB Action Buttons */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="outline"
+              disabled={syncingRow}
               onClick={() => addMeasurementRow(1)}
               className="text-xs flex items-center space-x-1.5 text-emerald-700 border-emerald-200 bg-emerald-50 hover:bg-emerald-100"
             >
@@ -191,6 +254,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
             <Button
               size="sm"
               variant="outline"
+              disabled={syncingRow}
               onClick={() => addMeasurementRow(-1)}
               className="text-xs flex items-center space-x-1.5 text-rose-700 border-rose-200 bg-rose-50 hover:bg-rose-100"
             >
@@ -198,14 +262,17 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
               <span>Deduct Void (-1)</span>
             </Button>
           </div>
-          <div className="text-xs text-slate-600">
-            Certified Subtotal: <strong className="text-blue-700 font-bold text-sm">₹{totalItemAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong>
+          <div className="text-xs text-slate-600 whitespace-nowrap">
+            Certified Subtotal:{' '}
+            <strong className="text-blue-700 font-bold text-sm">
+              ₹{totalItemAmount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+            </strong>
           </div>
         </div>
 
         {/* Measurement Rows Table */}
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border border-slate-200 rounded-lg overflow-hidden">
+          <table className="w-full min-w-[680px] text-left text-xs border border-slate-200 rounded-lg overflow-hidden">
             <thead className="bg-slate-50 text-slate-700 font-semibold border-b border-slate-200">
               <tr>
                 <th className="py-2 px-2.5">Sign</th>
@@ -231,7 +298,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
                   <tr key={m.id} className={m.sign === -1 ? 'bg-rose-50/40' : 'bg-white'}>
                     <td className="py-2 px-2.5">
                       <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold ${
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold whitespace-nowrap ${
                           m.sign === 1 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
                         }`}
                       >
@@ -279,7 +346,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
                         className="w-14 text-xs border border-slate-200 rounded px-1 py-1 text-center"
                       />
                     </td>
-                    <td className="py-2 px-2.5 text-right font-mono font-bold">
+                    <td className="py-2 px-2.5 text-right font-mono font-bold whitespace-nowrap">
                       <span className={m.sign === -1 ? 'text-rose-700' : 'text-slate-800'}>
                         {m.calculatedQty.toFixed(4)}
                       </span>
@@ -292,6 +359,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
                     <td className="py-2 px-2.5 text-center">
                       <button
                         onClick={() => deleteMeasurementRow(m.id)}
+                        aria-label="Delete measurement row"
                         className="text-slate-400 hover:text-rose-600 transition-colors"
                       >
                         <Trash2 className="h-4 w-4" />

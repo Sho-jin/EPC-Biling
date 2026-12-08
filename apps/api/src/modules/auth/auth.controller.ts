@@ -1,9 +1,9 @@
-import { Controller, Post, Body, Get, UseGuards, Res } from '@nestjs/common';
+import { Controller, Post, Body, Get, UseGuards, Res, Req } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentUser } from './decorators/current-user.decorator';
 import { TokenPayload } from './auth.service';
-import { Response } from 'express';
+import { Request, Response } from 'express';
 
 @Controller('auth')
 export class AuthController {
@@ -29,8 +29,15 @@ export class AuthController {
   }
 
   @Post('refresh')
-  async refresh(@Body() body: { refreshToken?: string }) {
-    const refreshToken = body.refreshToken;
+  async refresh(
+    @Body() body: { refreshToken?: string },
+    @Req() req: Request
+  ) {
+    let refreshToken = body?.refreshToken;
+    if (!refreshToken && req?.headers?.cookie) {
+      const match = req.headers.cookie.match(/(?:^|;\s*)epc_refresh_token=([^;]+)/);
+      if (match) refreshToken = decodeURIComponent(match[1]);
+    }
     if (!refreshToken) {
       throw new Error('Refresh token is required');
     }

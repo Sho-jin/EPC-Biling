@@ -1,4 +1,4 @@
-// Updated API client with token expiry, auto‑refresh, centralized 401 handling, and full typed helpers
+// API client with token expiry, auto-refresh, centralized 401 handling, and typed helpers
 export interface ApiError {
   message: string;
   statusCode?: number;
@@ -7,6 +7,12 @@ export interface ApiError {
 const API_BASE =
   import.meta.env.VITE_API_BASE_URL ||
   (import.meta.env.DEV ? '/api/v1' : 'https://epc-biling.onrender.com/api/v1');
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value?: string | null): boolean {
+  return Boolean(value && UUID_REGEX.test(value));
+}
 
 // ---------- Auth response contracts ----------
 export interface LoginResponse {
@@ -25,16 +31,17 @@ export interface MeResponse {
   user: any;
 }
 
-// ---------- Domain response contracts (minimal typings) ----------
+// ---------- Domain response contracts ----------
 export interface Project {
   id: string;
   name: string;
-  // add other fields as needed
+  projectCode?: string;
 }
 export interface Contract {
   id: string;
   name: string;
-  // other fields
+  contractNo?: string;
+  title?: string;
 }
 export interface BoqItem {
   boqItemId: string;
@@ -50,33 +57,49 @@ export interface Measurement {
   id: string;
   rowVersion: number;
   calculatedQty: number;
-  // other measurement fields
 }
 export interface DocumentMeta {
   id: string;
   filename: string;
-  url: string;
-  // other metadata
+  url?: string;
+  storageKey?: string;
 }
 export interface BillSubmitResponse {
-  bill: any; // full bill snapshot from backend
+  bill: any;
+  calculationSnapshot?: any;
 }
 export interface ApprovalItem {
   id: string;
   status: string;
-  // other fields
+  [key: string]: any;
 }
 export interface DashboardData {
-  // structure defined by backend; using any for now
+  totalBills?: number;
+  pendingApprovals?: number;
+  overdueBills?: number;
+  approvedBills?: number;
+  returnedBills?: number;
+  totalCertifiedPayable?: string | number;
+  totalPaid?: string | number;
+  outstandingReceivable?: string | number;
+  ageingBuckets?: Record<string, number>;
+  recentBills?: any[];
   [key: string]: any;
 }
 
 export class ApiClient {
   private static token: string | null = localStorage.getItem('epc_access_token');
-  private static expiryTimestamp: number | null = null; // epoch ms
-  private static refreshTimerId: NodeJS.Timeout | null = null;
+  private static expiryTimestamp: number | null = null;
+  private static refreshTimerId: ReturnType<typeof setTimeout> | null = null;
+  private static unauthorizedListeners = new Set<() => void>();
 
-  // ---------- Token handling ----------
+  public static onUnauthorized(listener: () => void): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => {
+      this.unauthorizedListeners.delete(listener);
+    };
+  }
+
   public static setToken(token: string | null, expiresIn?: number) {
     this.token = token;
     if (token) {
@@ -84,7 +107,6 @@ export class ApiClient {
     } else {
       localStorage.removeItem('epc_access_token');
     }
-    // set expiry if provided
     if (expiresIn) {
       this.expiryTimestamp = Date.now() + expiresIn * 1000;
       this.scheduleRefresh();
@@ -108,28 +130,23 @@ export class ApiClient {
   private static scheduleRefresh() {
     this.clearRefreshTimer();
     if (!this.expiryTimestamp) return;
-    const now = Date.now();
-    const msUntilRefresh = this.expiryTimestamp - now - 60_000; // 1 min before expiry
-    if (msUntilRefresh <= 0) return; // already expired or too close
+    const msUntilRefresh = this.expiryTimestamp - Date.now() - 60_000;
+    if (msUntilRefresh <= 0) return;
     this.refreshTimerId = setTimeout(async () => {
       try {
         await ApiClient.refresh();
-      } catch (e) {
-        // Refresh failed – treat as unauthenticated
+      } catch {
         ApiClient.handleUnauthenticated();
       }
     }, msUntilRefresh);
   }
 
-  // ---------- Centralized 401 handling ----------
   private static handleUnauthenticated() {
     this.setToken(null);
     this.clearRefreshTimer();
-    // Optional: redirect to login page; UI can react to token being null
-    // window.location.href = '/login';
+    this.unauthorizedListeners.forEach((cb) => cb());
   }
 
-  // ---------- Core request wrapper ----------
   public static async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
     const headers: Record<string, string> = {
       ...(options.headers as Record<string, string>),
@@ -152,9 +169,10 @@ export class ApiClient {
       });
 
       if (response.status === 401) {
-        // Unauthorized – clear session and abort
         ApiClient.handleUnauthenticated();
-        throw new Error('Unauthorized');
+        const unauthErr: any = new Error('Unauthorized');
+        unauthErr.statusCode = 401;
+        throw unauthErr;
       }
 
       if (!response.ok) {
@@ -164,7 +182,11 @@ export class ApiClient {
         } catch {
           errorData = { message: response.statusText };
         }
-        throw new Error(errorData.message || `Request failed with status ${response.status}`);
+        const err: any = new Error(
+          errorData.message || `Request failed with status ${response.status}`
+        );
+        err.statusCode = response.status;
+        throw err;
       }
 
       return (await response.json()) as T;
@@ -174,7 +196,6 @@ export class ApiClient {
     }
   }
 
-  // ---------- HTTP verbs ----------
   public static get<T>(endpoint: string) {
     return this.request<T>(endpoint, { method: 'GET' });
   }
@@ -195,7 +216,31 @@ export class ApiClient {
     return this.request<T>(endpoint, { method: 'DELETE' });
   }
 
-  // ---------- Refresh endpoint (used internally) ----------
+  public static async downloadBlob(endpoint: string, fallbackFilename: string): Promise<void> {
+    const headers: Record<string, string> = {};
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+    const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      throw new Error(`Export failed with status ${response.status}`);
+    }
+    const blob = await response.blob();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] || fallbackFilename;
+
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objectUrl);
+  }
+
   public static async refresh(): Promise<void> {
     const res = await this.post<RefreshResponse>('/auth/refresh');
     if (res.accessToken) {
@@ -206,12 +251,12 @@ export class ApiClient {
   }
 }
 
-// ---------- Typed helper export ----------
 export const api = {
-  // Generic helpers
   get: <T>(endpoint: string) => ApiClient.get<T>(endpoint),
   post: <T>(endpoint: string, body?: any, customHeaders?: Record<string, string>) =>
     ApiClient.post<T>(endpoint, body, customHeaders),
+  patch: <T>(endpoint: string, body?: any) => ApiClient.patch<T>(endpoint, body),
+
   // Auth
   login: (emailOrMobile: string, password: string) =>
     ApiClient.post<LoginResponse>('/auth/login', { emailOrMobile, password }).then((res) => {
@@ -222,10 +267,40 @@ export const api = {
   logout: () => ApiClient.post<any>('/auth/logout'),
   me: () => ApiClient.get<MeResponse>('/auth/me'),
 
-  // Projects & contracts
-  getProjects: () => ApiClient.get<Project[]>('/projects'),
-  getContracts: (projectId: string) => ApiClient.get<Contract[]>(`/projects/${projectId}/contracts`),
-  getBoq: (projectId: string) => ApiClient.get<BoqItem[]>(`/projects/${projectId}/boq`),
+  // Projects, contracts & BOQ
+  getProjects: async (): Promise<Project[]> => {
+    const rows = await ApiClient.get<any[]>('/projects');
+    return (rows || []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      projectCode: p.project_code || p.projectCode,
+    }));
+  },
+  getContracts: async (projectId: string): Promise<Contract[]> => {
+    const rows = await ApiClient.get<any[]>(`/projects/${projectId}/contracts`);
+    return (rows || []).map((c) => ({
+      id: c.id,
+      name: c.title || c.name || c.contract_no || 'Contract',
+      contractNo: c.contract_no || c.contractNo,
+      title: c.title,
+    }));
+  },
+  getBoq: async (projectId: string, contractId?: string): Promise<BoqItem[]> => {
+    const endpoint = contractId
+      ? `/projects/${projectId}/contracts/${contractId}/boq/cumulative-tracking`
+      : `/projects/${projectId}/boq`;
+    const rows = await ApiClient.get<any[]>(endpoint);
+    return (rows || []).map((item) => ({
+      boqItemId: item.boqItemId || item.id,
+      itemNo: item.itemNo || item.item_no,
+      description: item.description,
+      unit: item.unit,
+      contractRate: Number(item.contractRate ?? item.rate ?? 0),
+      contractQty: Number(item.contractQty ?? item.contract_qty ?? 0),
+      previousCumulativeQty: Number(item.previousCumulativeQty ?? item.previous_cumulative_qty ?? 0),
+      category: item.category || 'BOQ',
+    }));
+  },
 
   // Measurements
   postMeasurement: (billItemId: string, payload: any) =>
@@ -234,28 +309,54 @@ export const api = {
     ApiClient.patch<Measurement>(`/bill-items/${billItemId}/measurements/${measurementId}`, payload),
 
   // Documents
-  postDocument: (billId: string, formData: FormData) =>
-    ApiClient.post<DocumentMeta>(`/bills/${billId}/documents`, formData, {
-      'Idempotency-Key': crypto.randomUUID(),
-    }),
+  postDocument: (billId: string, formData: FormData, idempotencyKey?: string) => {
+    if (billId && !formData.get('billId')) {
+      formData.append('billId', billId);
+    }
+    if (!formData.get('documentType')) {
+      formData.append('documentType', 'SITE_PHOTOS');
+    }
+    return ApiClient.post<DocumentMeta>('/documents/upload', formData, {
+      'Idempotency-Key': idempotencyKey || crypto.randomUUID(),
+    });
+  },
+  getDocumentSignedUrl: (docId: string) =>
+    ApiClient.get<{ downloadUrl: string; expiresInSeconds: number }>(`/documents/${docId}/signed-url`),
+  updateDocumentVerification: (docId: string, verificationStatus: string) =>
+    ApiClient.patch<any>(`/documents/${docId}/verification`, { verificationStatus }),
 
-  // Bill submission
+  // Bills, Revisions, Exports & Payments
+  createDraftBill: (payload: any) => ApiClient.post<any>('/bills', payload),
+  getBills: (status?: string) =>
+    ApiClient.get<any[]>(status ? `/bills?status=${encodeURIComponent(status)}` : '/bills'),
+  getBillDetails: (billId: string) => ApiClient.get<any>(`/bills/${billId}`),
+  getBillRevisions: (billId: string) => ApiClient.get<any[]>(`/bills/${billId}/revisions`),
+  cloneBillRevision: (billId: string, correctionNote?: string) =>
+    ApiClient.post<any>(`/bills/${billId}/clone`, { correctionNote }),
   submitBill: (billId: string, payload: any, idempotencyKey: string) =>
     ApiClient.post<BillSubmitResponse>(`/bills/${billId}/submit`, payload, {
       'Idempotency-Key': idempotencyKey,
     }),
+  exportBillExcel: (billId: string, fallbackName = 'bill-abstract.xlsx') =>
+    ApiClient.downloadBlob(`/bills/${billId}/export/excel`, fallbackName),
+  exportBillPdf: (billId: string, fallbackName = 'bill-abstract.pdf') =>
+    ApiClient.downloadBlob(`/bills/${billId}/export/pdf`, fallbackName),
+  getPayments: (billId: string) => ApiClient.get<any>(`/bills/${billId}/payments`),
+  recordPayment: (billId: string, payload: any) =>
+    ApiClient.post<any>(`/bills/${billId}/payments`, payload),
 
-  // HQ approvals & comments (basic stubs)
+  // HQ approvals, comments & revision diff
   getApprovalsQueue: () => ApiClient.get<ApprovalItem[]>('/approvals/queue'),
-  getComments: (billId: string) => ApiClient.get<any[]>(`/bills/${billId}/review_comments`),
-  postComment: (billId: string, comment: any) =>
-    ApiClient.post<any>(`/bills/${billId}/review_comments`, comment),
-  approveBill: (approvalId: string) =>
-    ApiClient.post<any>(`/approvals/${approvalId}/approve`),
-  returnBill: (approvalId: string, payload: any) =>
-    ApiClient.post<any>(`/approvals/${approvalId}/return`, payload),
-  rejectBill: (approvalId: string, payload: any) =>
-    ApiClient.post<any>(`/approvals/${approvalId}/reject`, payload),
+  getComments: (revisionId: string) => ApiClient.get<any[]>(`/approvals/${revisionId}/comments`),
+  postComment: (revisionId: string, comment: any) =>
+    ApiClient.post<any>(`/approvals/${revisionId}/comments`, comment),
+  approveBill: (revisionId: string) => ApiClient.post<any>(`/approvals/${revisionId}/approve`),
+  returnBill: (revisionId: string, payload: any) =>
+    ApiClient.post<any>(`/approvals/${revisionId}/return`, payload),
+  rejectBill: (revisionId: string, payload: any) =>
+    ApiClient.post<any>(`/approvals/${revisionId}/reject`, payload),
+  getRevisionDiff: (revIdA: string, revIdB: string) =>
+    ApiClient.get<any[]>(`/approvals/${revIdA}/diff/${revIdB}`),
 
   // Dashboard
   getDashboard: () => ApiClient.get<DashboardData>('/reports/dashboard'),

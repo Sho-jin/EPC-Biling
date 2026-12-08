@@ -3,15 +3,15 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { AuthProvider, useAuth } from '../AuthContext';
 import { api } from '../../lib/api-client';
 
-// Mock the api client and ApiClient
-vi.mock('../../lib/api-client', async () => {
-  const actual = await vi.importActual('../../lib/api-client');
+vi.mock('../../lib/api-client', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, any>;
   return {
     ...actual,
     ApiClient: {
       getToken: vi.fn(() => 'dummy-token'),
       setToken: vi.fn(),
       refresh: vi.fn(),
+      onUnauthorized: vi.fn(() => () => {}),
     },
     api: {
       login: vi.fn(),
@@ -40,7 +40,10 @@ describe('AuthContext', () => {
   });
 
   test('login succeeds with backend response', async () => {
-    (api.login as jest.Mock).mockResolvedValue({
+    (api.me as any).mockResolvedValue({
+      user: { id: 'user-1', fullName: 'Demo User', email: 'demo@example.com', role: 'SITE_ENGINEER', companyId: 'comp-001' },
+    });
+    (api.login as any).mockResolvedValue({
       tokens: { accessToken: 'token-123', expiresIn: 3600 },
       user: { id: 'user-1', fullName: 'Demo User', email: 'demo@example.com', role: 'SITE_ENGINEER', companyId: 'comp-001' },
     });
@@ -55,7 +58,8 @@ describe('AuthContext', () => {
   });
 
   test('login fallback to demo user on network error', async () => {
-    (api.login as jest.Mock).mockRejectedValue(new Error('Network'));
+    (api.me as any).mockResolvedValue({ user: null });
+    (api.login as any).mockRejectedValue(new Error('Network'));
     render(
       <AuthProvider>
         <TestComponent />
@@ -67,14 +71,17 @@ describe('AuthContext', () => {
   });
 
   test('401 response triggers session cleanup', async () => {
-    localStorage.setItem('epc_demo_user', JSON.stringify({ id: 'user-2', fullName: 'Old', email: '', role: 'SITE_ENGINEER', companyId: '' }));
-    (api.me as jest.Mock).mockRejectedValue({ response: { status: 401 } });
+    localStorage.setItem(
+      'epc_demo_user',
+      JSON.stringify({ id: 'user-2', fullName: 'Old', email: '', role: 'SITE_ENGINEER', companyId: '' })
+    );
+    (api.me as any).mockRejectedValue({ response: { status: 401 } });
     render(
       <AuthProvider>
         <TestComponent />
       </AuthProvider>
     );
     await waitFor(() => expect(screen.getByTestId('auth-status')).toHaveTextContent('no-auth'));
-    expect(screen.getByTestId('user-id')).toHaveTextContent('none');
+    await waitFor(() => expect(screen.getByTestId('user-id')).toHaveTextContent('none'));
   });
 });

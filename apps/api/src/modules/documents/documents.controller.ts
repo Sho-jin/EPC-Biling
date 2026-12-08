@@ -1,9 +1,11 @@
 import {
   Controller,
   Post,
+  Patch,
   Get,
   Param,
   Body,
+  Headers,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -27,6 +29,7 @@ export class DocumentsController {
     @Body('billId') billId: string,
     @Body('revisionId') revisionId: string,
     @Body('documentType') documentType: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
     @UploadedFile() file?: UploadFile,
     @CurrentUser() user?: TokenPayload
   ) {
@@ -41,8 +44,18 @@ export class DocumentsController {
       revisionId || null,
       documentType,
       file,
-      user!
+      user!,
+      idempotencyKey
     );
+  }
+
+  @Patch(':id/verification')
+  async updateVerification(
+    @Param('id') documentId: string,
+    @Body('verificationStatus') verificationStatus: string,
+    @CurrentUser() user: TokenPayload
+  ) {
+    return this.documentsService.updateVerificationStatus(documentId, verificationStatus, user);
   }
 
   @Get(':id/signed-url')

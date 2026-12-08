@@ -29,6 +29,11 @@ export class ApprovalsController {
     return this.approvalsService.getApprovalQueue();
   }
 
+  @Get(':revId/comments')
+  async getComments(@Param('revId') revId: string) {
+    return this.approvalsService.getComments(revId);
+  }
+
   @Post(':revId/comments')
   @Roles(UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.PROJECT_MANAGER)
   async addComment(

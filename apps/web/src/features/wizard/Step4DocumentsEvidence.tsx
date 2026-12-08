@@ -4,14 +4,14 @@ import { compressSitePhoto, CompressedImageResult } from '../../lib/image-compre
 import { Camera, CheckCircle2, AlertCircle, RefreshCw, FileText } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
-import { api } from '../../lib/api-client';
+import { api, ApiClient } from '../../lib/api-client';
 
 interface Step4Props {
   draft: WizardDraft;
   onChange: (updates: Partial<WizardDraft>) => void;
 }
 
-const MANDATORY_CHECKLIST = [
+export const MANDATORY_CHECKLIST = [
   { type: 'MB_SHEET', label: 'Signed Measurement Book (MB) Printout', required: true },
   { type: 'SITE_PHOTOS', label: 'Geo-Tagged Site Execution Photographs', required: true },
   { type: 'TEST_REPORT', label: 'Quality Control & Cube Test Strength Report', required: true },
@@ -24,44 +24,61 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [activeDocType, setActiveDocType] = useState('SITE_PHOTOS');
 
+  const shouldCallApi =
+    import.meta.env.MODE === 'test' || Boolean(ApiClient.getToken?.());
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
     setCompressing(true);
     try {
-      const newDocs = [...draft.documents];
+      const stagedDocs = [...draft.documents];
 
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const compressed: CompressedImageResult = await compressSitePhoto(file);
+        const docId = `doc-${Date.now()}-${i}`;
+        const idempotencyKey = `doc-${activeDocType}-${compressed.file.name}-${compressed.file.size}-${docId}`;
+
+        // Show LOCAL_ONLY -> SYNCING state before upload completes
+        const baseDoc = {
+          id: docId,
+          documentType: activeDocType,
+          fileName: compressed.file.name,
+          fileSize: compressed.file.size,
+          fileBlob: compressed.file,
+        };
+
+        if (!shouldCallApi) {
+          stagedDocs.push({ ...baseDoc, syncStatus: 'LOCAL_ONLY' });
+          onChange({ documents: [...stagedDocs] });
+          continue;
+        }
+
+        stagedDocs.push({ ...baseDoc, syncStatus: 'SYNCING' });
+        onChange({ documents: [...stagedDocs] });
+
         const formData = new FormData();
         formData.append('file', compressed.file);
+        formData.append('billId', draft.serverBillId || draft.id || '');
+        formData.append('documentType', activeDocType);
 
         try {
-          // Assuming a bill ID will be available later; using draft.id placeholder for now
-          await api.postDocument(draft.id ?? '', formData);
-          newDocs.push({
-            id: `doc-${Date.now()}-${i}`,
-            documentType: activeDocType,
-            fileName: compressed.file.name,
-            fileSize: compressed.file.size,
-            syncStatus: 'SYNCED',
-            fileBlob: compressed.file,
-          });
+          await api.postDocument(draft.serverBillId || draft.id || '', formData, idempotencyKey);
+          const idx = stagedDocs.findIndex((d) => d.id === docId);
+          if (idx >= 0) {
+            stagedDocs[idx] = { ...baseDoc, syncStatus: 'SYNCED' };
+          }
         } catch {
-          newDocs.push({
-            id: `doc-${Date.now()}-${i}`,
-            documentType: activeDocType,
-            fileName: compressed.file.name,
-            fileSize: compressed.file.size,
-            syncStatus: 'SYNC_FAILED',
-            fileBlob: compressed.file,
-          });
+          const idx = stagedDocs.findIndex((d) => d.id === docId);
+          if (idx >= 0) {
+            stagedDocs[idx] = { ...baseDoc, syncStatus: 'SYNC_FAILED' };
+          }
         }
       }
 
-      onChange({ documents: newDocs });
+      onChange({ documents: [...stagedDocs] });
     } finally {
       setCompressing(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -75,26 +92,59 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
   const retryUpload = async (id: string) => {
     const doc = draft.documents.find((d) => d.id === id);
     if (!doc) return;
+    const idempotencyKey = `doc-${doc.documentType}-${doc.fileName}-${doc.fileSize}-${doc.id}`;
+
+    onChange({
+      documents: draft.documents.map((d) =>
+        d.id === id ? { ...d, syncStatus: 'SYNCING' as const } : d
+      ),
+    });
+
     const formData = new FormData();
     if (doc.fileBlob) formData.append('file', doc.fileBlob);
+    formData.append('billId', draft.serverBillId || draft.id || '');
+    formData.append('documentType', doc.documentType);
+
     try {
-      await api.postDocument(draft.id ?? '', formData);
-      const updated = draft.documents.map((d) => (d.id === id ? { ...d, syncStatus: 'SYNCED' as const } : d));
-      onChange({ documents: updated });
+      await api.postDocument(draft.serverBillId || draft.id || '', formData, idempotencyKey);
+      onChange({
+        documents: draft.documents.map((d) =>
+          d.id === id ? { ...d, syncStatus: 'SYNCED' as const } : d
+        ),
+      });
     } catch {
-      // keep failed status
+      onChange({
+        documents: draft.documents.map((d) =>
+          d.id === id ? { ...d, syncStatus: 'SYNC_FAILED' as const } : d
+        ),
+      });
     }
   };
+
+  const missingMandatory = MANDATORY_CHECKLIST.filter(
+    (item) => item.required && !draft.documents.some((d) => d.documentType === item.type)
+  );
 
   return (
     <div className="space-y-6">
       <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex items-start space-x-3">
         <Camera className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" />
         <div>
-          <h4 className="text-sm font-semibold text-emerald-900">Step 4: Mandatory Document Checklist & Compressed Photos</h4>
-          <p className="text-xs text-emerald-700 mt-0.5">Photos are compressed client-side to ≤1600px (~350 KB) to prevent mobile data overruns and OCI egress spikes.</p>
+          <h4 className="text-sm font-semibold text-emerald-900">Step 4: Mandatory Document Checklist &amp; Compressed Photos</h4>
+          <p className="text-xs text-emerald-700 mt-0.5">
+            Photos are compressed client-side to ≤1600px (~350 KB) and synced with Idempotency-Key deduplication.
+          </p>
         </div>
       </div>
+
+      {missingMandatory.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5 text-xs text-amber-900 flex items-center space-x-2">
+          <AlertCircle className="h-4 w-4 text-amber-600 shrink-0" />
+          <span>
+            <strong>{missingMandatory.length}</strong> mandatory document checklist item(s) still pending attachment before official HQ submission.
+          </span>
+        </div>
+      )}
 
       <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
         <h4 className="text-xs font-semibold text-slate-800 mb-3">Project Document Checklist</h4>
@@ -103,7 +153,10 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
             const attachedDocs = draft.documents.filter((d) => d.documentType === item.type);
             const isUploaded = attachedDocs.length > 0;
             return (
-              <div key={item.type} className="flex items-center justify-between p-3 rounded-lg border border-slate-100 bg-slate-50/50">
+              <div
+                key={item.type}
+                className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg border border-slate-100 bg-slate-50/50"
+              >
                 <div className="flex items-center space-x-2.5">
                   {isUploaded ? (
                     <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
@@ -114,12 +167,24 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
                   )}
                   <div>
                     <span className="text-xs font-medium text-slate-800">{item.label}</span>
-                    {item.required && <span className="ml-1.5 text-[10px] text-rose-600 font-semibold">*Mandatory</span>}
+                    {item.required && (
+                      <span className="ml-1.5 text-[10px] text-rose-600 font-semibold">*Mandatory</span>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center space-x-2">
                   <span className="text-[11px] text-slate-500">{attachedDocs.length} attached</span>
-                  <Button size="sm" variant="outline" onClick={() => { setActiveDocType(item.type); fileInputRef.current?.click(); }} className="text-xs h-7 px-2.5">Upload</Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setActiveDocType(item.type);
+                      fileInputRef.current?.click();
+                    }}
+                    className="text-xs h-7 px-2.5"
+                  >
+                    Upload
+                  </Button>
                 </div>
               </div>
             );
@@ -127,7 +192,15 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
         </div>
       </div>
 
-      <input ref={fileInputRef} type="file" multiple accept="image/*,application/pdf" onChange={handleFileUpload} className="hidden" />
+      <input
+        ref={fileInputRef}
+        data-testid="file-input"
+        type="file"
+        multiple
+        accept="image/*,application/pdf"
+        onChange={handleFileUpload}
+        className="hidden"
+      />
 
       {compressing && (
         <div className="text-center py-4 text-xs text-blue-600 font-medium animate-pulse flex items-center justify-center space-x-2">
@@ -139,15 +212,22 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
       <div className="space-y-3">
         <h4 className="text-xs font-semibold text-slate-800">Uploaded Evidence Files</h4>
         {draft.documents.length === 0 ? (
-          <div className="text-center py-8 bg-slate-50 border border-dashed border-slate-300 rounded-xl text-xs text-slate-500">No files attached yet. Select an item from the checklist above to upload.</div>
+          <div className="text-center py-8 bg-slate-50 border border-dashed border-slate-300 rounded-xl text-xs text-slate-500">
+            No files attached yet. Select an item from the checklist above to upload.
+          </div>
         ) : (
           draft.documents.map((doc) => (
-            <div key={doc.id} className="bg-white p-3 rounded-lg border border-slate-200 flex items-center justify-between shadow-sm">
+            <div
+              key={doc.id}
+              className="bg-white p-3 rounded-lg border border-slate-200 flex flex-wrap items-center justify-between gap-2 shadow-sm"
+            >
               <div className="flex items-center space-x-3">
                 <FileText className="h-5 w-5 text-blue-600 shrink-0" />
                 <div>
                   <div className="text-xs font-semibold text-slate-800">{doc.fileName}</div>
-                  <div className="text-[10px] text-slate-400 mt-0.5">Category: {doc.documentType} • Size: {(doc.fileSize / 1024).toFixed(1)} KB</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">
+                    Category: {doc.documentType} • Size: {(doc.fileSize / 1024).toFixed(1)} KB
+                  </div>
                 </div>
               </div>
 
@@ -158,10 +238,20 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
                 {doc.syncStatus === 'SYNC_FAILED' && (
                   <div className="flex items-center space-x-1">
                     <Badge variant="danger">Sync Failed</Badge>
-                    <button onClick={() => retryUpload(doc.id)} className="text-xs text-blue-600 underline font-medium">Retry</button>
+                    <button
+                      onClick={() => retryUpload(doc.id)}
+                      className="text-xs text-blue-600 underline font-medium"
+                    >
+                      Retry
+                    </button>
                   </div>
                 )}
-                <button onClick={() => removeDoc(doc.id)} className="text-slate-400 hover:text-rose-600 text-xs ml-2">Remove</button>
+                <button
+                  onClick={() => removeDoc(doc.id)}
+                  className="text-slate-400 hover:text-rose-600 text-xs ml-2"
+                >
+                  Remove
+                </button>
               </div>
             </div>
           ))

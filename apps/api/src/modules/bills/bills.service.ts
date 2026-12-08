@@ -2,12 +2,16 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  Optional,
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import { BillSequencesService } from './bill-sequences.service';
 import { CalculationsService } from '../calculations/calculations.service';
+import { RevisionsService } from '../revisions/revisions.service';
 import { BillStatus, BillType, DeductionRuleInput } from '@epc-billflow/shared';
+import Decimal from 'decimal.js';
+import * as ExcelJS from 'exceljs';
 
 export interface CreateBillDto {
   projectId: string;
@@ -25,7 +29,8 @@ export class BillsService {
   constructor(
     private readonly databaseService: DatabaseService,
     private readonly billSequencesService: BillSequencesService,
-    private readonly calculationsService: CalculationsService
+    private readonly calculationsService: CalculationsService,
+    @Optional() private readonly revisionsService?: RevisionsService
   ) {}
 
   /**
@@ -301,5 +306,327 @@ export class BillsService {
     });
 
     return result;
+  }
+
+  /**
+   * Lists bills with optional status filter
+   */
+  async listBills(status?: string) {
+    const pool = this.databaseService.getPool();
+    const params: any[] = [];
+    let whereClause = '';
+    if (status) {
+      params.push(status);
+      whereClause = 'WHERE b.status = $1';
+    }
+    const query = `
+      SELECT
+        b.*,
+        p.name AS project_name,
+        p.project_code,
+        c.contract_no,
+        u.full_name AS created_by_name,
+        br.revision_number,
+        br.correction_note,
+        br.calculation_snapshot
+      FROM bills b
+      LEFT JOIN projects p ON b.project_id = p.id
+      LEFT JOIN contracts c ON b.contract_id = c.id
+      LEFT JOIN users u ON b.created_by = u.id
+      LEFT JOIN bill_revisions br ON b.current_revision_id = br.id
+      ${whereClause}
+      ORDER BY b.updated_at DESC
+    `;
+    const res = await pool.query(query, params);
+    return res.rows;
+  }
+
+  /**
+   * Lists all revisions for a bill
+   */
+  async getBillRevisions(billId: string) {
+    const pool = this.databaseService.getPool();
+    const res = await pool.query(
+      `SELECT br.*, u.full_name AS submitted_by_name
+       FROM bill_revisions br
+       LEFT JOIN users u ON br.submitted_by = u.id
+       WHERE br.bill_id = $1
+       ORDER BY br.revision_number ASC`,
+      [billId]
+    );
+    return res.rows;
+  }
+
+  /**
+   * Clones the current revision of a bill into editable Revision N+1
+   */
+  async cloneLatestRevision(billId: string, correctionNote: string, user: { userId: string }) {
+    if (!this.revisionsService) {
+      throw new BadRequestException('RevisionsService unavailable');
+    }
+    const pool = this.databaseService.getPool();
+    const billRes = await pool.query(`SELECT current_revision_id FROM bills WHERE id = $1`, [billId]);
+    if (billRes.rows.length === 0 || !billRes.rows[0].current_revision_id) {
+      throw new NotFoundException(`Bill ${billId} or active revision not found`);
+    }
+    return this.revisionsService.cloneToNextRevision(
+      billRes.rows[0].current_revision_id,
+      correctionNote || 'Cloned revision for edits',
+      user
+    );
+  }
+
+  /**
+   * Exports bill abstract & itemized measurement book as an Excel (.xlsx) workbook
+   */
+  async exportBillExcel(billId: string): Promise<{ buffer: Buffer; filename: string }> {
+    const details = await this.getBillDetails(billId);
+    const { bill, currentRevision, items } = details;
+    const snapshot = currentRevision?.calculation_snapshot || {};
+
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'EPC BillFlow';
+    workbook.created = new Date();
+
+    const summarySheet = workbook.addWorksheet('RA Bill Abstract');
+    summarySheet.columns = [
+      { header: 'Field', key: 'field', width: 36 },
+      { header: 'Value', key: 'value', width: 42 },
+    ];
+    summarySheet.addRows([
+      { field: 'Bill Number', value: bill.bill_number },
+      { field: 'Bill Type', value: bill.bill_type },
+      { field: 'Status', value: bill.status },
+      { field: 'Revision', value: `Rev ${currentRevision?.revision_number ?? 0}` },
+      { field: 'Period', value: `${bill.billing_period_start} to ${bill.billing_period_end}` },
+      { field: 'Bill Date', value: String(bill.bill_date) },
+      { field: 'Work Value (Pre-GST)', value: snapshot.workValuePreGst || '0.00' },
+      { field: 'Output GST', value: snapshot.outputGstAmount || '0.00' },
+      { field: 'Gross Bill Amount', value: snapshot.grossBillAmount || '0.00' },
+      { field: 'Total Deductions', value: snapshot.totalDeductions || '0.00' },
+      { field: 'Net Payable Amount', value: snapshot.netPayableAmount || '0.00' },
+    ]);
+
+    const itemsSheet = workbook.addWorksheet('BOQ & Measurements');
+    itemsSheet.columns = [
+      { header: 'Item No', key: 'itemNo', width: 14 },
+      { header: 'Description', key: 'desc', width: 42 },
+      { header: 'Unit', key: 'unit', width: 10 },
+      { header: 'Contract Rate', key: 'rate', width: 15 },
+      { header: 'Part Rate %', key: 'partRate', width: 12 },
+      { header: 'Previous Qty', key: 'prevQty', width: 15 },
+      { header: 'Current Qty', key: 'currQty', width: 15 },
+      { header: 'Cumulative Qty', key: 'cumQty', width: 15 },
+      { header: 'Current Amount', key: 'amount', width: 18 },
+    ];
+
+    for (const item of items) {
+      itemsSheet.addRow({
+        itemNo: item.snapshot_item_no,
+        desc: item.snapshot_desc,
+        unit: item.snapshot_unit,
+        rate: Number(item.contract_rate),
+        partRate: Number(item.part_rate_pct),
+        prevQty: Number(item.previous_qty),
+        currQty: Number(item.current_qty),
+        cumQty: Number(item.cumulative_qty),
+        amount: Number(item.current_amount),
+      });
+    }
+
+    const raw = await workbook.xlsx.writeBuffer();
+    const safeNo = String(bill.bill_number || billId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    return {
+      buffer: Buffer.from(raw),
+      filename: `${safeNo}_Rev${currentRevision?.revision_number ?? 0}.xlsx`,
+    };
+  }
+
+  /**
+   * Exports a clean PDF abstract for a bill revision
+   */
+  async exportBillPdf(billId: string): Promise<{ buffer: Buffer; filename: string }> {
+    const details = await this.getBillDetails(billId);
+    const { bill, currentRevision, items } = details;
+    const snapshot = currentRevision?.calculation_snapshot || {};
+
+    const lines = [
+      `EPC BILLFLOW - GOVERNMENT EPC BILL ABSTRACT`,
+      `Bill Number: ${bill.bill_number}  |  Type: ${bill.bill_type}  |  Revision: ${currentRevision?.revision_number ?? 0}`,
+      `Status: ${bill.status}  |  Bill Date: ${bill.bill_date}`,
+      `Billing Period: ${bill.billing_period_start} to ${bill.billing_period_end}`,
+      `------------------------------------------------------------------------`,
+      `Work Value (Pre-GST) : INR ${snapshot.workValuePreGst || '0.00'}`,
+      `Output GST           : INR ${snapshot.outputGstAmount || '0.00'}`,
+      `Gross Bill Amount    : INR ${snapshot.grossBillAmount || '0.00'}`,
+      `Total Deductions     : INR ${snapshot.totalDeductions || '0.00'}`,
+      `Net Certified Payable: INR ${snapshot.netPayableAmount || '0.00'}`,
+      `------------------------------------------------------------------------`,
+      `Certified BOQ Items (${items.length}):`,
+      ...items.slice(0, 20).map(
+        (i: any) =>
+          `${i.snapshot_item_no} | Qty: ${i.current_qty} ${i.snapshot_unit} @ ${i.certified_rate} = INR ${i.current_amount}`
+      ),
+    ];
+
+    const buffer = this.buildSimplePdf(lines);
+    const safeNo = String(bill.bill_number || billId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    return {
+      buffer,
+      filename: `${safeNo}_Rev${currentRevision?.revision_number ?? 0}.pdf`,
+    };
+  }
+
+  private buildSimplePdf(lines: string[]): Buffer {
+    const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+    const textCommands = lines
+      .map((line, idx) => `${idx === 0 ? '50 760 Td' : '0 -16 Td'} (${esc(line)}) Tj`)
+      .join('\n');
+    const streamContent = `BT\n/F1 10 Tf\n${textCommands}\nET\n`;
+
+    const objs = [
+      `1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`,
+      `2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n`,
+      `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n`,
+      `4 0 obj\n<< /Length ${Buffer.byteLength(streamContent, 'utf8')} >>\nstream\n${streamContent}endstream\nendobj\n`,
+      `5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`,
+    ];
+
+    let pdf = '%PDF-1.4\n';
+    const offsets: number[] = [0];
+    for (const obj of objs) {
+      offsets.push(Buffer.byteLength(pdf, 'utf8'));
+      pdf += obj;
+    }
+    const xrefOffset = Buffer.byteLength(pdf, 'utf8');
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i++) {
+      pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    return Buffer.from(pdf, 'utf8');
+  }
+
+  /**
+   * Lists recorded payments and balance summary for a bill
+   */
+  async getBillPayments(billId: string) {
+    const pool = this.databaseService.getPool();
+    const details = await this.getBillDetails(billId);
+    const netPayable = new Decimal(details.currentRevision?.calculation_snapshot?.netPayableAmount || 0);
+
+    const logsRes = await pool.query(
+      `SELECT id, new_values, user_id, created_at
+       FROM audit_logs
+       WHERE table_name = 'bills' AND record_id = $1 AND action = 'PAYMENT_RECORDED'
+       ORDER BY created_at ASC`,
+      [billId]
+    );
+
+    let totalPaid = new Decimal(0);
+    const payments = logsRes.rows.map((r) => {
+      const amt = new Decimal(r.new_values?.amount || 0);
+      totalPaid = totalPaid.plus(amt);
+      return {
+        id: r.id,
+        amount: amt.toFixed(2),
+        paymentMode: r.new_values?.paymentMode || 'NEFT/RTGS',
+        referenceNo: r.new_values?.referenceNo || '',
+        paymentDate: r.new_values?.paymentDate || r.created_at,
+        remarks: r.new_values?.remarks || '',
+        recordedAt: r.created_at,
+      };
+    });
+
+    const balanceRemaining = Decimal.max(0, netPayable.minus(totalPaid));
+    return {
+      billId,
+      billNumber: details.bill.bill_number,
+      status: details.bill.status,
+      netPayableAmount: netPayable.toFixed(2),
+      totalPaidAmount: totalPaid.toFixed(2),
+      balanceRemaining: balanceRemaining.toFixed(2),
+      payments,
+    };
+  }
+
+  /**
+   * Records a partial or full payment against an approved bill using Decimal precision
+   */
+  async recordPayment(
+    billId: string,
+    dto: { amount: number | string; paymentMode?: string; referenceNo?: string; paymentDate?: string; remarks?: string },
+    user: { userId: string }
+  ) {
+    const paymentAmount = new Decimal(dto.amount || 0);
+    if (paymentAmount.lte(0)) {
+      throw new BadRequestException('Payment amount must be greater than zero');
+    }
+
+    const allowedStates = [
+      BillStatus.APPROVED,
+      BillStatus.READY_FOR_SUBMISSION,
+      BillStatus.SUBMITTED_TO_DEPARTMENT,
+      BillStatus.PAYMENT_PENDING,
+      BillStatus.PARTIALLY_PAID,
+    ];
+
+    return this.databaseService.withTransaction(async (client) => {
+      const billRes = await client.query(`SELECT * FROM bills WHERE id = $1 FOR UPDATE`, [billId]);
+      if (billRes.rows.length === 0) {
+        throw new NotFoundException(`Bill with ID ${billId} not found`);
+      }
+      const bill = billRes.rows[0];
+      if (!allowedStates.includes(bill.status)) {
+        throw new BadRequestException(`Cannot record payment for bill in status '${bill.status}'`);
+      }
+
+      const revRes = await client.query(`SELECT calculation_snapshot FROM bill_revisions WHERE id = $1`, [
+        bill.current_revision_id,
+      ]);
+      const netPayable = new Decimal(revRes.rows[0]?.calculation_snapshot?.netPayableAmount || 0);
+
+      const priorRes = await client.query(
+        `SELECT new_values FROM audit_logs WHERE table_name = 'bills' AND record_id = $1 AND action = 'PAYMENT_RECORDED'`,
+        [billId]
+      );
+      let priorPaid = new Decimal(0);
+      for (const r of priorRes.rows) {
+        priorPaid = priorPaid.plus(new Decimal(r.new_values?.amount || 0));
+      }
+
+      const newTotalPaid = priorPaid.plus(paymentAmount);
+      if (netPayable.gt(0) && newTotalPaid.gt(netPayable)) {
+        throw new BadRequestException(
+          `Payment exceeds remaining balance (Remaining: ${netPayable.minus(priorPaid).toFixed(2)})`
+        );
+      }
+
+      const nextStatus =
+        netPayable.gt(0) && newTotalPaid.gte(netPayable) ? BillStatus.PAID : BillStatus.PARTIALLY_PAID;
+
+      await client.query(`UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`, [
+        nextStatus,
+        billId,
+      ]);
+
+      const payload = {
+        amount: paymentAmount.toFixed(2),
+        paymentMode: dto.paymentMode || 'NEFT/RTGS',
+        referenceNo: dto.referenceNo || `UTR-${Date.now()}`,
+        paymentDate: dto.paymentDate || new Date().toISOString().slice(0, 10),
+        remarks: dto.remarks || '',
+        cumulativePaid: newTotalPaid.toFixed(2),
+        netPayable: netPayable.toFixed(2),
+      };
+
+      await client.query(
+        `INSERT INTO audit_logs (table_name, record_id, action, new_values, user_id)
+         VALUES ('bills', $1, 'PAYMENT_RECORDED', $2, $3)`,
+        [billId, JSON.stringify(payload), user.userId]
+      );
+
+      return this.getBillPayments(billId);
+    });
   }
 }

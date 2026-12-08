@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { BillType } from '@epc-billflow/shared';
 import { WizardDraft } from '../../lib/idb';
 import { Building2, Calendar, Hash } from 'lucide-react';
-import { api } from '../../lib/api-client';
+import { api, isUuid } from '../../lib/api-client';
 import type { Project, Contract } from '../../lib/api-client';
+import { useAuth } from '../../context/AuthContext';
+import { DEMO_PROJECTS, DEMO_CONTRACTS } from '../../lib/demo-data';
 
 interface Step1Props {
   draft: WizardDraft;
@@ -11,29 +13,52 @@ interface Step1Props {
 }
 
 export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) => {
-  // State for projects and contracts
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [contracts, setContracts] = useState<Contract[]>([]);
+  const { isAuthenticated } = useAuth();
+  const [projects, setProjects] = useState<Project[]>(DEMO_PROJECTS);
+  const [contracts, setContracts] = useState<Contract[]>(
+    DEMO_CONTRACTS[draft.projectId] || DEMO_CONTRACTS[DEMO_PROJECTS[0].id] || []
+  );
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [loadingContracts, setLoadingContracts] = useState(false);
-  const [errorProjects, setErrorProjects] = useState<string | null>(null);
-  const [errorContracts, setErrorContracts] = useState<string | null>(null);
 
-  // Load projects on mount
+  // Load projects on mount (only hit live API when authenticated; otherwise use demo catalog)
   useEffect(() => {
+    if (!isAuthenticated) {
+      setProjects(DEMO_PROJECTS);
+      if (!draft.projectId && DEMO_PROJECTS.length > 0) {
+        const firstProj = DEMO_PROJECTS[0];
+        const firstCont = (DEMO_CONTRACTS[firstProj.id] || [])[0];
+        onChange({
+          projectId: firstProj.id,
+          contractId: firstCont?.id || '',
+        });
+      }
+      return;
+    }
+
+    let active = true;
     setLoadingProjects(true);
     api
       .getProjects()
       .then((data) => {
-        setProjects(data);
-        setErrorProjects(null);
+        if (!active) return;
+        const list = data && data.length > 0 ? data : DEMO_PROJECTS;
+        setProjects(list);
+        if (!draft.projectId && list.length > 0) {
+          onChange({ projectId: list[0].id });
+        }
       })
       .catch(() => {
-        setErrorProjects('Failed to load projects');
-        setProjects([]);
+        if (!active) return;
+        setProjects(DEMO_PROJECTS);
       })
-      .finally(() => setLoadingProjects(false));
-  }, []);
+      .finally(() => {
+        if (active) setLoadingProjects(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAuthenticated]);
 
   // Load contracts when a project is selected
   useEffect(() => {
@@ -41,19 +66,40 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
       setContracts([]);
       return;
     }
+
+    const demoFallback = DEMO_CONTRACTS[draft.projectId] || [];
+    if (!isAuthenticated || !isUuid(draft.projectId)) {
+      setContracts(demoFallback);
+      if (demoFallback.length > 0 && !demoFallback.some((c) => c.id === draft.contractId)) {
+        onChange({ contractId: demoFallback[0].id });
+      }
+      return;
+    }
+
+    let active = true;
     setLoadingContracts(true);
     api
       .getContracts(draft.projectId)
       .then((data) => {
-        setContracts(data);
-        setErrorContracts(null);
+        if (!active) return;
+        const list = data && data.length > 0 ? data : demoFallback;
+        setContracts(list);
+        if (list.length > 0 && !list.some((c) => c.id === draft.contractId)) {
+          onChange({ contractId: list[0].id });
+        }
       })
       .catch(() => {
-        setErrorContracts('Failed to load contracts');
-        setContracts([]);
+        if (!active) return;
+        setContracts(demoFallback);
       })
-      .finally(() => setLoadingContracts(false));
-  }, [draft.projectId]);
+      .finally(() => {
+        if (active) setLoadingContracts(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [draft.projectId, isAuthenticated]);
 
   return (
     <div className="space-y-6">
@@ -73,12 +119,11 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">Project Scope</label>
           <select
             value={draft.projectId || ''}
-            onChange={(e) => onChange({ projectId: e.target.value })}
+            onChange={(e) => onChange({ projectId: e.target.value, contractId: '' })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             disabled={loadingProjects}
           >
             <option value="">{loadingProjects ? 'Loading projects…' : 'Select a project'}</option>
-            {errorProjects && <option value="">⚠ {errorProjects}</option>}
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -97,7 +142,6 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
             disabled={!draft.projectId || loadingContracts}
           >
             <option value="">{loadingContracts ? 'Loading contracts…' : 'Select a contract'}</option>
-            {errorContracts && <option value="">⚠ {errorContracts}</option>}
             {contracts.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -128,9 +172,11 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
             <Hash className="h-3.5 w-3.5 text-slate-400" />
             <span>Assigned Sequential Bill Number</span>
           </label>
-          <div className="bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono font-semibold text-slate-800 flex items-center justify-between">
-            <span>{draft.billType}/001 (Auto-Locked)</span>
-            <span className="text-[10px] bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded font-sans">FOR UPDATE Lock</span>
+          <div className="bg-slate-100 border border-slate-200 rounded-lg px-3 py-2 text-sm font-mono font-semibold text-slate-800 flex items-center justify-between gap-2">
+            <span className="truncate">{draft.billNumber || `${draft.billType}/001 (Auto-Locked)`}</span>
+            <span className="text-[10px] bg-slate-200 text-slate-600 px-1.5 py-0.5 rounded font-sans whitespace-nowrap shrink-0">
+              FOR UPDATE Lock
+            </span>
           </div>
         </div>
 

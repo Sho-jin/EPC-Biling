@@ -81,8 +81,21 @@ export class DocumentsService {
     revisionId: string | null,
     documentType: string,
     file: UploadFile,
-    user: { userId: string }
+    user: { userId: string },
+    idempotencyKey?: string
   ) {
+    const client = this.databaseService.getPool();
+    if (idempotencyKey) {
+      const existing = await client.query(
+        `SELECT response_body FROM idempotency_keys WHERE key = $1 AND user_id = $2`,
+        [idempotencyKey, user.userId]
+      );
+      if (existing.rows.length > 0) {
+        this.logger.log(`Idempotency cache hit on document upload: ${idempotencyKey}`);
+        return existing.rows[0].response_body;
+      }
+    }
+
     const maxSize = 25 * 1024 * 1024; // 25 MB
     if (file.size > maxSize) {
       throw new BadRequestException(`File size exceeds 25 MB limit (${file.size} bytes)`);
@@ -114,7 +127,6 @@ export class DocumentsService {
     }
 
     // Store record in database
-    const client = this.databaseService.getPool();
     const query = `
       INSERT INTO documents (
         bill_id, bill_revision_id, document_type, file_name,
@@ -132,7 +144,40 @@ export class DocumentsService {
       storageKey,
       user.userId,
     ]);
+    const savedDoc = res.rows[0];
 
+    if (idempotencyKey) {
+      await client.query(
+        `INSERT INTO idempotency_keys (key, user_id, endpoint, response_status, response_body)
+         VALUES ($1, $2, '/documents/upload', 201, $3)
+         ON CONFLICT (key) DO NOTHING`,
+        [idempotencyKey, user.userId, JSON.stringify(savedDoc)]
+      );
+    }
+
+    return savedDoc;
+  }
+
+  async updateVerificationStatus(
+    documentId: string,
+    verificationStatus: string,
+    user: { userId: string }
+  ) {
+    const allowed = ['PENDING', 'VERIFIED', 'INVALID', 'MISSING', 'REQUIRES_REPLACEMENT'];
+    if (!allowed.includes(verificationStatus)) {
+      throw new BadRequestException(`Invalid verification status: ${verificationStatus}`);
+    }
+    const client = this.databaseService.getPool();
+    const res = await client.query(
+      `UPDATE documents
+       SET verification_status = $1, verified_by = $2, verified_at = NOW()
+       WHERE id = $3
+       RETURNING *`,
+      [verificationStatus, user.userId, documentId]
+    );
+    if (res.rows.length === 0) {
+      throw new NotFoundException(`Document ${documentId} not found`);
+    }
     return res.rows[0];
   }
 

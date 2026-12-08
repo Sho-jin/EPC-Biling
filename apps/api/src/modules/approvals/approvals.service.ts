@@ -39,6 +39,7 @@ export class ApprovalsService {
         b.bill_number,
         b.bill_type,
         b.status as bill_status,
+        b.created_by as creator_id,
         b.billing_period_start,
         b.billing_period_end,
         b.bill_date,
@@ -91,6 +92,22 @@ export class ApprovalsService {
       ReviewCommentStatus.OPEN,
     ]);
     return res.rows[0];
+  }
+
+  /**
+   * Lists review comments for a bill revision
+   */
+  async getComments(revisionId: string) {
+    const client = this.databaseService.getPool();
+    const res = await client.query(
+      `SELECT rc.*, u.full_name AS author_name
+       FROM review_comments rc
+       LEFT JOIN users u ON rc.author_id = u.id
+       WHERE rc.bill_revision_id = $1
+       ORDER BY rc.created_at ASC`,
+      [revisionId]
+    );
+    return res.rows;
   }
 
   /**
