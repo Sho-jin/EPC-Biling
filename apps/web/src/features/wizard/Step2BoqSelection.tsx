@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { WizardDraft } from '../../lib/idb';
-import { Search, Check, AlertTriangle } from 'lucide-react';
+import { Search, Check, AlertTriangle, AlertCircle, RefreshCw } from 'lucide-react';
 import { api, isUuid } from '../../lib/api-client';
 import type { BoqItem } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
@@ -12,44 +12,72 @@ interface Step2Props {
 }
 
 export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isDemoMode } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
-  const [boqItems, setBoqItems] = useState<BoqItem[]>(DEMO_BOQ_ITEMS);
+  const [boqItems, setBoqItems] = useState<BoqItem[]>([]);
   const [loadingBoq, setLoadingBoq] = useState(false);
+  const [boqError, setBoqError] = useState<string | null>(null);
+  const [boqAttempt, setBoqAttempt] = useState(0);
 
-  // Load BOQ items when contract is selected; fall back gracefully to demo BOQ when offline
+  // Load BOQ items for the selected contract. Never substitute demo BOQ in authenticated mode.
   useEffect(() => {
+    let active = true;
+
     if (!draft.contractId) {
       setBoqItems([]);
-      return;
+      setBoqError(null);
+      setLoadingBoq(false);
+      return () => { active = false; };
     }
 
-    if (!isAuthenticated || !isUuid(draft.projectId) || !isUuid(draft.contractId)) {
+    if (isDemoMode && !isAuthenticated) {
       setBoqItems(DEMO_BOQ_ITEMS);
-      return;
+      setBoqError(null);
+      setLoadingBoq(false);
+      return () => { active = false; };
     }
 
-    let active = true;
+    if (!isAuthenticated) {
+      setBoqItems([]);
+      setBoqError('Please sign in to load contract BOQ items.');
+      setLoadingBoq(false);
+      return () => { active = false; };
+    }
+
+    if (!isUuid(draft.projectId) || !isUuid(draft.contractId)) {
+      setBoqItems([]);
+      setBoqError('The selected project or contract has an invalid identifier. Please return to Step 1.');
+      setLoadingBoq(false);
+      return () => { active = false; };
+    }
+
+    setBoqItems([]);
+    setBoqError(null);
     setLoadingBoq(true);
-    api
-      .getBoq(draft.projectId, draft.contractId)
+
+    api.getBoq(draft.projectId, draft.contractId)
       .then((data) => {
         if (!active) return;
-        setBoqItems(data && data.length > 0 ? data : DEMO_BOQ_ITEMS);
+        const list = Array.isArray(data) ? data : [];
+        setBoqItems(list);
+        const validIds = new Set(list.map((item) => item.boqItemId));
+        const retained = draft.selectedItems.filter((item) => validIds.has(item.boqItemId));
+        if (retained.length !== draft.selectedItems.length) {
+          onChange({ selectedItems: retained });
+        }
       })
-      .catch(() => {
+      .catch((error: any) => {
         if (!active) return;
-        setBoqItems(DEMO_BOQ_ITEMS);
+        setBoqItems([]);
+        setBoqError(error?.message || 'Unable to load BOQ items. Please retry.');
       })
       .finally(() => {
         if (active) setLoadingBoq(false);
       });
 
-    return () => {
-      active = false;
-    };
-  }, [draft.projectId, draft.contractId, isAuthenticated]);
+    return () => { active = false; };
+  }, [draft.projectId, draft.contractId, isAuthenticated, isDemoMode, boqAttempt]);
 
   const selectedItemIds = new Set(draft.selectedItems.map((i) => i.boqItemId));
   const categories = ['ALL', ...Array.from(new Set(boqItems.map((b) => b.category || 'BOQ')))];
@@ -122,11 +150,17 @@ export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => 
         </div>
       </div>
 
-      {loadingBoq && <p className="text-sm text-slate-600">Loading BOQ items…</p>}
+      {loadingBoq && <p role="status" className="text-sm text-slate-600">Loading BOQ items…</p>}
+      {boqError && (
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+          <span className="flex items-center gap-2"><AlertCircle className="h-4 w-4" />{boqError}</span>
+          {isAuthenticated && <button type="button" onClick={() => setBoqAttempt((n) => n + 1)} className="inline-flex items-center gap-1 font-semibold underline"><RefreshCw className="h-3.5 w-3.5" /> Retry</button>}
+        </div>
+      )}
 
-      {!loadingBoq && filteredItems.length === 0 ? (
+      {!loadingBoq && !boqError && filteredItems.length === 0 ? (
         <div className="bg-slate-50 border border-dashed border-slate-300 rounded-xl p-6 text-center text-xs text-slate-500">
-          No BOQ items match your filter.
+          {boqItems.length === 0 ? 'No BOQ items are available for this contract.' : 'No BOQ items match your filter.'}
         </div>
       ) : (
         <div className="space-y-3">
@@ -142,7 +176,7 @@ export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => 
             return (
               <div
                 key={item.boqItemId}
-                onClick={() => toggleItem(item)}
+                onClick={() => { if (!loadingBoq && !boqError) toggleItem(item); }}
                 className={`p-4 rounded-xl border transition-all cursor-pointer ${
                   isSelected ? 'bg-blue-50/70 border-blue-400 shadow-sm' : 'bg-white border-slate-200 hover:border-slate-300'
                 }`}

@@ -13,93 +13,126 @@ interface Step1Props {
 }
 
 export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) => {
-  const { isAuthenticated } = useAuth();
-  const [projects, setProjects] = useState<Project[]>(DEMO_PROJECTS);
-  const [contracts, setContracts] = useState<Contract[]>(
-    DEMO_CONTRACTS[draft.projectId] || DEMO_CONTRACTS[DEMO_PROJECTS[0].id] || []
-  );
+  const { isAuthenticated, isDemoMode } = useAuth();
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [contracts, setContracts] = useState<Contract[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
   const [loadingContracts, setLoadingContracts] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [contractsError, setContractsError] = useState<string | null>(null);
+  const [projectsAttempt, setProjectsAttempt] = useState(0);
+  const [contractsAttempt, setContractsAttempt] = useState(0);
 
-  // Load projects on mount (only hit live API when authenticated; otherwise use demo catalog)
+  // Load projects from the authenticated API. Demo records are used only in explicit demo mode.
   useEffect(() => {
-    if (!isAuthenticated) {
+    let active = true;
+
+    if (isDemoMode && !isAuthenticated) {
       setProjects(DEMO_PROJECTS);
-      if (!draft.projectId && DEMO_PROJECTS.length > 0) {
-        const firstProj = DEMO_PROJECTS[0];
-        const firstCont = (DEMO_CONTRACTS[firstProj.id] || [])[0];
-        onChange({
-          projectId: firstProj.id,
-          contractId: firstCont?.id || '',
-        });
-      }
-      return;
+      setProjectsError(null);
+      setLoadingProjects(false);
+      return () => { active = false; };
     }
 
-    let active = true;
+    if (!isAuthenticated) {
+      setProjects([]);
+      setProjectsError('Please sign in to load projects.');
+      setLoadingProjects(false);
+      return () => { active = false; };
+    }
+
+    setProjects([]);
+    setProjectsError(null);
     setLoadingProjects(true);
-    api
-      .getProjects()
+
+    api.getProjects()
       .then((data) => {
         if (!active) return;
-        const list = data && data.length > 0 ? data : DEMO_PROJECTS;
+        const list = Array.isArray(data) ? data : [];
         setProjects(list);
-        if (!draft.projectId && list.length > 0) {
-          onChange({ projectId: list[0].id });
+        if (draft.projectId && !list.some((project) => project.id === draft.projectId)) {
+          onChange({ projectId: '', contractId: '', selectedItems: [] });
         }
       })
-      .catch(() => {
+      .catch((error: any) => {
         if (!active) return;
-        setProjects(DEMO_PROJECTS);
+        setProjects([]);
+        setProjectsError(error?.message || 'Unable to load projects. Please retry.');
       })
       .finally(() => {
         if (active) setLoadingProjects(false);
       });
-    return () => {
-      active = false;
-    };
-  }, [isAuthenticated]);
 
-  // Load contracts when a project is selected
+    return () => { active = false; };
+  }, [isAuthenticated, isDemoMode, projectsAttempt]);
+
+  // Load contracts only for the currently selected project.
   useEffect(() => {
+    let active = true;
+
     if (!draft.projectId) {
       setContracts([]);
-      return;
+      setContractsError(null);
+      setLoadingContracts(false);
+      return () => { active = false; };
     }
 
-    const demoFallback = DEMO_CONTRACTS[draft.projectId] || [];
-    if (!isAuthenticated || !isUuid(draft.projectId)) {
-      setContracts(demoFallback);
-      if (demoFallback.length > 0 && !demoFallback.some((c) => c.id === draft.contractId)) {
-        onChange({ contractId: demoFallback[0].id });
+    if (isDemoMode && !isAuthenticated) {
+      const demoContracts = DEMO_CONTRACTS[draft.projectId] || [];
+      setContracts(demoContracts);
+      setContractsError(null);
+      if (draft.contractId && !demoContracts.some((contract) => contract.id === draft.contractId)) {
+        onChange({ contractId: '', selectedItems: [] });
       }
-      return;
+      return () => { active = false; };
     }
 
-    let active = true;
+    if (!isAuthenticated) {
+      setContracts([]);
+      setContractsError('Please sign in to load contracts.');
+      setLoadingContracts(false);
+      return () => { active = false; };
+    }
+
+    if (!isUuid(draft.projectId)) {
+      setContracts([]);
+      setContractsError('The selected project has an invalid identifier.');
+      setLoadingContracts(false);
+      onChange({ contractId: '', selectedItems: [] });
+      return () => { active = false; };
+    }
+
+    setContracts([]);
+    setContractsError(null);
     setLoadingContracts(true);
-    api
-      .getContracts(draft.projectId)
+
+    api.getContracts(draft.projectId)
       .then((data) => {
         if (!active) return;
-        const list = data && data.length > 0 ? data : demoFallback;
+        const list = Array.isArray(data) ? data : [];
         setContracts(list);
-        if (list.length > 0 && !list.some((c) => c.id === draft.contractId)) {
-          onChange({ contractId: list[0].id });
+        if (draft.contractId && !list.some((contract) => contract.id === draft.contractId)) {
+          onChange({ contractId: '', selectedItems: [] });
         }
       })
-      .catch(() => {
+      .catch((error: any) => {
         if (!active) return;
-        setContracts(demoFallback);
+        setContracts([]);
+        setContractsError(error?.message || 'Unable to load contracts. Please retry.');
+        onChange({ contractId: '', selectedItems: [] });
       })
       .finally(() => {
         if (active) setLoadingContracts(false);
       });
 
-    return () => {
-      active = false;
-    };
-  }, [draft.projectId, isAuthenticated]);
+    return () => { active = false; };
+  }, [draft.projectId, isAuthenticated, isDemoMode, contractsAttempt]);
+
+  const handleProjectChange = (projectId: string) => {
+    onChange({ projectId, contractId: '', selectedItems: [] });
+    setContracts([]);
+    setContractsError(null);
+  };
 
   return (
     <div className="space-y-6">
@@ -119,9 +152,9 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
           <label className="block text-xs font-semibold text-slate-700 mb-1.5">Project Scope</label>
           <select
             value={draft.projectId || ''}
-            onChange={(e) => onChange({ projectId: e.target.value, contractId: '' })}
+            onChange={(e) => handleProjectChange(e.target.value)}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            disabled={loadingProjects}
+            disabled={loadingProjects || (!isDemoMode && !isAuthenticated)}
           >
             <option value="">{loadingProjects ? 'Loading projects…' : 'Select a project'}</option>
             {projects.map((p) => (
@@ -130,6 +163,15 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
               </option>
             ))}
           </select>
+          {projectsError && (
+            <div role="alert" className="mt-2 flex items-center justify-between gap-2 text-xs text-red-700">
+              <span>{projectsError}</span>
+              {isAuthenticated && <button type="button" onClick={() => setProjectsAttempt((n) => n + 1)} className="font-semibold underline">Retry</button>}
+            </div>
+          )}
+          {!loadingProjects && !projectsError && projects.length === 0 && (
+            <p className="mt-2 text-xs text-slate-500">No projects are assigned to your account.</p>
+          )}
         </div>
 
         {/* Contract Selection */}
@@ -139,7 +181,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
             value={draft.contractId || ''}
             onChange={(e) => onChange({ contractId: e.target.value })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            disabled={!draft.projectId || loadingContracts}
+            disabled={!draft.projectId || loadingContracts || (!isDemoMode && !isAuthenticated)}
           >
             <option value="">{loadingContracts ? 'Loading contracts…' : 'Select a contract'}</option>
             {contracts.map((c) => (
@@ -148,6 +190,15 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
               </option>
             ))}
           </select>
+          {contractsError && (
+            <div role="alert" className="mt-2 flex items-center justify-between gap-2 text-xs text-red-700">
+              <span>{contractsError}</span>
+              {isAuthenticated && <button type="button" onClick={() => setContractsAttempt((n) => n + 1)} className="font-semibold underline">Retry</button>}
+            </div>
+          )}
+          {!loadingContracts && !contractsError && draft.projectId && contracts.length === 0 && (
+            <p className="mt-2 text-xs text-slate-500">No contracts are available for this project.</p>
+          )}
         </div>
 
         {/* Bill Type */}
