@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, isUuid } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
-import { getDemoBills } from '../../lib/demo-data';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
 import { RefreshCw, Layers, GitBranch } from 'lucide-react';
@@ -18,127 +17,85 @@ export const RevisionDiffView: React.FC = () => {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    const demoOpts = getDemoBills().map((b) => ({
-      id: b.billId,
-      label: `${b.billNumber} — ${b.projectName} (Rev ${b.revisionNumber})`,
-    }));
-
+    let cancelled = false;
     if (!isAuthenticated) {
-      setBillOptions(demoOpts);
-      if (demoOpts.length > 0 && !billId) setBillId(demoOpts[0].id);
-      return;
+      setBillOptions([]);
+      setBillId('');
+      setError('Sign in to load bills and revisions.');
+      return () => { cancelled = true; };
     }
 
-    api
-      .getBills()
+    setError(null);
+    api.getBills()
       .then((rows) => {
-        if (Array.isArray(rows) && rows.length > 0) {
-          const opts = rows.map((r: any) => ({
-            id: r.id,
-            label: `${r.bill_number} — ${r.project_name || 'Project'} (Rev ${r.revision_number ?? 0})`,
+        if (cancelled) return;
+        const opts = (Array.isArray(rows) ? rows : [])
+          .filter((row: any) => isUuid(row.id))
+          .map((row: any) => ({
+            id: row.id,
+            label: `${row.bill_number || 'Bill'} — ${row.project_name || 'Project'} (Rev ${row.revision_number ?? 0})`,
           }));
-          setBillOptions(opts);
-          if (!billId) setBillId(opts[0].id);
-        } else {
-          setBillOptions(demoOpts);
-          if (demoOpts.length > 0 && !billId) setBillId(demoOpts[0].id);
-        }
+        setBillOptions(opts);
+        setBillId((current) => opts.some((option) => option.id === current) ? current : (opts[0]?.id || ''));
+        if (opts.length === 0) setError('No bills are available for your account yet.');
       })
-      .catch(() => {
-        setBillOptions(demoOpts);
-        if (demoOpts.length > 0 && !billId) setBillId(demoOpts[0].id);
+      .catch((err: any) => {
+        if (!cancelled) {
+          setBillOptions([]);
+          setBillId('');
+          setError(err?.message || 'Could not load bills from the server.');
+        }
       });
+    return () => { cancelled = true; };
   }, [isAuthenticated]);
 
   const loadRevisions = async (id: string) => {
     if (!id) return;
+    if (!isAuthenticated || !isUuid(id)) {
+      setError('Enter a valid server bill ID and sign in to load revisions.');
+      setRevisions([]);
+      setDiffRows(null);
+      return;
+    }
     setLoading(true);
     setError(null);
     setStatusMessage(null);
-
-    if (isAuthenticated && isUuid(id)) {
-      try {
-        const data = await api.getBillRevisions(id);
-        setRevisions(data);
-        setSelectedRevIdx(data.length >= 2 ? data.length - 1 : -1);
-        if (data.length >= 2) {
-          const d = await api.getRevisionDiff(data[data.length - 2].id, data[data.length - 1].id);
-          setDiffRows(d);
-        } else {
-          setDiffRows(null);
-        }
-        setLoading(false);
-        return;
-      } catch {
-        setError('Could not fetch live revisions for this bill ID.');
+    try {
+      const data = await api.getBillRevisions(id);
+      setRevisions(data);
+      setSelectedRevIdx(data.length >= 2 ? data.length - 1 : (data.length === 1 ? 0 : -1));
+      if (data.length >= 2) {
+        const diff = await api.getRevisionDiff(data[data.length - 2].id, data[data.length - 1].id);
+        setDiffRows(diff);
+      } else {
+        setDiffRows(null);
       }
-    }
-
-    // Demo fallback revision synthesis
-    const found = getDemoBills().find((b) => b.billId === id);
-    if (found) {
-      const rev0 = {
-        id: `${found.billId}-rev-0`,
-        revision_number: 0,
-        status: found.revisionNumber > 0 ? 'RETURNED' : found.status,
-      };
-      const revs = [rev0];
-      if (found.revisionNumber > 0 || found.status === 'RETURNED') {
-        revs.push({
-          id: `${found.billId}-rev-1`,
-          revision_number: 1,
-          status: 'DRAFT',
-        });
-      }
-      setRevisions(revs);
-      setSelectedRevIdx(revs.length > 1 ? 1 : 0);
-      setDiffRows(
-        revs.length > 1
-          ? [
-              {
-                itemNo: 'BOQ-05',
-                description: 'Brick Masonry Pier P12',
-                oldPartRatePct: '100.00',
-                newPartRatePct: '100.00',
-                oldQty: '158.0000',
-                newQty: '157.4074',
-                oldAmount: '853200.00',
-                newAmount: '850000.00',
-                hasChanges: true,
-              },
-            ]
-          : null
-      );
-    } else {
-      setError('Bill ID not found.');
+      if (data.length === 0) setError('No revisions were returned for this bill.');
+    } catch (err: any) {
       setRevisions([]);
       setDiffRows(null);
+      setSelectedRevIdx(-1);
+      setError(err?.message || 'Could not fetch revisions for this bill.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleClone = async () => {
     if (!billId) return;
-    setStatusMessage(null);
-    if (isAuthenticated && isUuid(billId)) {
-      try {
-        const res = await api.cloneBillRevision(billId, 'Cloned from Revision Diff view');
-        setStatusMessage(
-          `Cloned into editable Revision ${res.newRevision?.revision_number ?? 'N+1'}.`
-        );
-        await loadRevisions(billId);
-        return;
-      } catch (err: any) {
-        setError(err?.message || 'Failed to clone bill');
-        return;
-      }
+    if (!isAuthenticated || !isUuid(billId)) {
+      setError('A valid authenticated server bill is required to clone a revision.');
+      return;
     }
-    const nextNum = revisions.length;
-    setRevisions((prev) => [
-      ...prev,
-      { id: `${billId}-rev-${nextNum}`, revision_number: nextNum, status: 'DRAFT' },
-    ]);
-    setStatusMessage(`Cloned latest snapshot into Revision ${nextNum} (Demo Mode).`);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const res = await api.cloneBillRevision(billId, 'Cloned from Revision Diff view');
+      setStatusMessage(`Cloned into editable Revision ${res.newRevision?.revision_number ?? 'N+1'}.`);
+      await loadRevisions(billId);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to clone bill revision.');
+    }
   };
 
   return (
@@ -201,12 +158,12 @@ export const RevisionDiffView: React.FC = () => {
                 onChange={async (e) => {
                   const idx = Number(e.target.value);
                   setSelectedRevIdx(idx);
-                  if (idx > 0 && isAuthenticated && isUuid(billId)) {
+                  if (idx > 0 && isUuid(billId)) {
                     try {
                       const rows = await api.getRevisionDiff(revisions[idx - 1].id, revisions[idx].id);
                       setDiffRows(rows);
-                    } catch {
-                      // keep existing
+                    } catch (err: any) {
+                      setError(err?.message || 'Could not load the selected revision comparison.');
                     }
                   }
                 }}

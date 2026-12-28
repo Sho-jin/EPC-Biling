@@ -5,7 +5,6 @@ import { Building2, Calendar, Hash } from 'lucide-react';
 import { api, isUuid } from '../../lib/api-client';
 import type { Project, Contract } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
-import { DEMO_PROJECTS, DEMO_CONTRACTS } from '../../lib/demo-data';
 
 interface Step1Props {
   draft: WizardDraft;
@@ -13,7 +12,7 @@ interface Step1Props {
 }
 
 export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) => {
-  const { isAuthenticated, isDemoMode } = useAuth();
+  const { isAuthenticated } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
   const [contracts, setContracts] = useState<Contract[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
@@ -23,16 +22,9 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
   const [projectsAttempt, setProjectsAttempt] = useState(0);
   const [contractsAttempt, setContractsAttempt] = useState(0);
 
-  // Load projects from the authenticated API. Demo records are used only in explicit demo mode.
+  // Load projects from the authenticated API.
   useEffect(() => {
     let active = true;
-
-    if (isDemoMode && !isAuthenticated) {
-      setProjects(DEMO_PROJECTS);
-      setProjectsError(null);
-      setLoadingProjects(false);
-      return () => { active = false; };
-    }
 
     if (!isAuthenticated) {
       setProjects([]);
@@ -64,7 +56,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
       });
 
     return () => { active = false; };
-  }, [isAuthenticated, isDemoMode, projectsAttempt]);
+  }, [isAuthenticated, projectsAttempt]);
 
   // Load contracts only for the currently selected project.
   useEffect(() => {
@@ -74,16 +66,6 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
       setContracts([]);
       setContractsError(null);
       setLoadingContracts(false);
-      return () => { active = false; };
-    }
-
-    if (isDemoMode && !isAuthenticated) {
-      const demoContracts = DEMO_CONTRACTS[draft.projectId] || [];
-      setContracts(demoContracts);
-      setContractsError(null);
-      if (draft.contractId && !demoContracts.some((contract) => contract.id === draft.contractId)) {
-        onChange({ contractId: '', selectedItems: [] });
-      }
       return () => { active = false; };
     }
 
@@ -126,7 +108,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
       });
 
     return () => { active = false; };
-  }, [draft.projectId, isAuthenticated, isDemoMode, contractsAttempt]);
+  }, [draft.projectId, isAuthenticated, contractsAttempt]);
 
   const handleProjectChange = (projectId: string) => {
     onChange({ projectId, contractId: '', selectedItems: [] });
@@ -154,7 +136,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
             value={draft.projectId || ''}
             onChange={(e) => handleProjectChange(e.target.value)}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            disabled={loadingProjects || (!isDemoMode && !isAuthenticated)}
+            disabled={loadingProjects || !isAuthenticated}
           >
             <option value="">{loadingProjects ? 'Loading projects…' : 'Select a project'}</option>
             {projects.map((p) => (
@@ -181,7 +163,7 @@ export const Step1ProjectDetails: React.FC<Step1Props> = ({ draft, onChange }) =
             value={draft.contractId || ''}
             onChange={(e) => onChange({ contractId: e.target.value })}
             className="w-full text-sm bg-white border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-            disabled={!draft.projectId || loadingContracts || (!isDemoMode && !isAuthenticated)}
+            disabled={!draft.projectId || loadingContracts || !isAuthenticated}
           >
             <option value="">{loadingContracts ? 'Loading contracts…' : 'Select a contract'}</option>
             {contracts.map((c) => (

@@ -27,7 +27,7 @@ const TestComponent = () => {
     <div>
       <div data-testid="user-id">{user?.id ?? 'none'}</div>
       <div data-testid="auth-status">{isAuthenticated ? 'auth' : 'no-auth'}</div>
-      <button onClick={() => login('demo@example.com', 'pass')}>Login</button>
+      <button onClick={() => login('demo@example.com', 'pass').catch(() => undefined)}>Login</button>
       <button onClick={logout}>Logout</button>
     </div>
   );
@@ -57,7 +57,7 @@ describe('AuthContext', () => {
     expect(screen.getByTestId('auth-status')).toHaveTextContent('auth');
   });
 
-  test('login fallback to demo user on network error', async () => {
+  test('login failure leaves the user unauthenticated', async () => {
     (api.me as any).mockResolvedValue({ user: null });
     (api.login as any).mockRejectedValue(new Error('Network'));
     render(
@@ -66,15 +66,11 @@ describe('AuthContext', () => {
       </AuthProvider>
     );
     screen.getByText('Login').click();
-    await waitFor(() => expect(screen.getByTestId('user-id')).not.toHaveTextContent('none'));
-    expect(screen.getByTestId('user-id')).toHaveTextContent('11111111-1111-1111-1111-111111111111');
+    await waitFor(() => expect(screen.getByTestId('user-id')).toHaveTextContent('none'));
+    expect(screen.getByTestId('auth-status')).toHaveTextContent('no-auth');
   });
 
   test('401 response triggers session cleanup', async () => {
-    localStorage.setItem(
-      'epc_demo_user',
-      JSON.stringify({ id: 'user-2', fullName: 'Old', email: '', role: 'SITE_ENGINEER', companyId: '' })
-    );
     (api.me as any).mockRejectedValue({ response: { status: 401 } });
     render(
       <AuthProvider>

@@ -9,17 +9,13 @@ import { Step4DocumentsEvidence } from './Step4DocumentsEvidence';
 import { Step5ReviewSubmit } from './Step5ReviewSubmit';
 import { Button } from '../../components/ui/button';
 import { BillType } from '@epc-billflow/shared';
-import { DEMO_PROJECTS, DEMO_CONTRACTS } from '../../lib/demo-data';
 import { NavTab } from '../../components/Navbar';
 import { ArrowRight, ArrowLeft, CheckCircle2, AlertTriangle, RotateCcw } from 'lucide-react';
 
-const DEFAULT_PROJECT_ID = DEMO_PROJECTS[0].id;
-const DEFAULT_CONTRACT_ID = DEMO_CONTRACTS[DEFAULT_PROJECT_ID][0].id;
-
 export const INITIAL_DRAFT: WizardDraft = {
   id: 'active-bill-draft',
-  projectId: DEFAULT_PROJECT_ID,
-  contractId: DEFAULT_CONTRACT_ID,
+  projectId: '',
+  contractId: '',
   billType: BillType.RA,
   billingPeriodStart: '2026-11-01',
   billingPeriodEnd: '2026-11-30',
@@ -63,16 +59,14 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
     }
     getDraftFromIDB('active-bill-draft').then((loaded) => {
       if (loaded) {
-        // Migrate legacy non-UUID demo placeholders cleanly
-        const migrated: WizardDraft = {
+        // Discard legacy demo identifiers; real UUID-backed drafts remain intact.
+        const restored: WizardDraft = {
           ...loaded,
-          projectId:
-            loaded.projectId === 'proj-mumbai-metro' ? DEFAULT_PROJECT_ID : loaded.projectId,
-          contractId:
-            loaded.contractId === 'cont-mmrda-2024-01' ? DEFAULT_CONTRACT_ID : loaded.contractId,
+          projectId: isUuid(loaded.projectId) ? loaded.projectId : '',
+          contractId: isUuid(loaded.contractId) ? loaded.contractId : '',
         };
-        setDraft(migrated);
-        setLastSaved(new Date().toLocaleTimeString());
+        setDraft(restored);
+        setLastSaved(new Date(loaded.updatedAt || Date.now()).toLocaleTimeString());
       }
     });
   }, [initialDraft]);

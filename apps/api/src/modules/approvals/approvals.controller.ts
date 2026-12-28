@@ -24,18 +24,18 @@ export class ApprovalsController {
   ) {}
 
   @Get('queue')
-  @Roles(UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
-  async getQueue() {
-    return this.approvalsService.getApprovalQueue();
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
+  async getQueue(@CurrentUser() user: TokenPayload) {
+    return this.approvalsService.getApprovalQueue(user);
   }
 
   @Get(':revId/comments')
-  async getComments(@Param('revId') revId: string) {
-    return this.approvalsService.getComments(revId);
+  async getComments(@Param('revId') revId: string, @CurrentUser() user: TokenPayload) {
+    return this.approvalsService.getComments(revId, user);
   }
 
   @Post(':revId/comments')
-  @Roles(UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.PROJECT_MANAGER)
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.PROJECT_MANAGER)
   async addComment(
     @Param('revId') revId: string,
     @Body() dto: CreateReviewCommentDto,
@@ -45,7 +45,7 @@ export class ApprovalsController {
   }
 
   @Post(':revId/approve')
-  @Roles(UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
   async approve(
     @Param('revId') revId: string,
     @CurrentUser() user: TokenPayload
@@ -54,7 +54,7 @@ export class ApprovalsController {
   }
 
   @Post(':revId/return')
-  @Roles(UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
   async returnBill(
     @Param('revId') revId: string,
     @Body('returnNote') returnNote: string,
@@ -64,7 +64,7 @@ export class ApprovalsController {
   }
 
   @Post(':revId/reject')
-  @Roles(UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
+  @Roles(UserRole.SYSTEM_ADMIN, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN)
   async rejectBill(
     @Param('revId') revId: string,
     @Body('reason') reason: string,
@@ -76,8 +76,11 @@ export class ApprovalsController {
   @Get(':revIdA/diff/:revIdB')
   async diffRevisions(
     @Param('revIdA') revIdA: string,
-    @Param('revIdB') revIdB: string
+    @Param('revIdB') revIdB: string,
+    @CurrentUser() user: TokenPayload
   ) {
+    await this.approvalsService.assertRevisionAccess(revIdA, user);
+    await this.approvalsService.assertRevisionAccess(revIdB, user);
     return this.revisionsService.diffRevisions(revIdA, revIdB);
   }
 }

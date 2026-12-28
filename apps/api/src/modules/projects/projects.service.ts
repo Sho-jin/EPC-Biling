@@ -64,7 +64,12 @@ export class ProjectsService {
 
   async listProjects(user: { userId: string; role: string; companyId: string }) {
     const client = this.databaseService.getPool();
-    if (user.role === UserRole.SYSTEM_ADMIN || user.role === UserRole.COMPANY_ADMIN) {
+    if (user.role === UserRole.SYSTEM_ADMIN) {
+      const res = await client.query(`SELECT * FROM projects ORDER BY created_at DESC`);
+      return res.rows;
+    }
+
+    if (user.role === UserRole.COMPANY_ADMIN) {
       const res = await client.query(
         `SELECT * FROM projects WHERE company_id = $1 ORDER BY created_at DESC`,
         [user.companyId]
@@ -76,10 +81,10 @@ export class ProjectsService {
       SELECT p.*
       FROM projects p
       JOIN project_users pu ON p.id = pu.project_id
-      WHERE pu.user_id = $1
+      WHERE pu.user_id = $1 AND p.company_id = $2
       ORDER BY p.created_at DESC
     `;
-    const res = await client.query(query, [user.userId]);
+    const res = await client.query(query, [user.userId, user.companyId]);
     return res.rows;
   }
 
@@ -87,12 +92,18 @@ export class ProjectsService {
     const client = this.databaseService.getPool();
     const query = `
       INSERT INTO project_users (project_id, user_id, role)
-      VALUES ($1, $2, $3)
+      SELECT p.id, u.id, $3
+      FROM projects p
+      JOIN users u ON u.id = $2 AND u.company_id = p.company_id AND u.is_active = TRUE
+      WHERE p.id = $1
       ON CONFLICT (project_id, user_id)
       DO UPDATE SET role = EXCLUDED.role
       RETURNING *
     `;
     const res = await client.query(query, [projectId, userId, role]);
+    if (res.rows.length === 0) {
+      throw new NotFoundException('Project or active same-company user not found');
+    }
     return res.rows[0];
   }
 

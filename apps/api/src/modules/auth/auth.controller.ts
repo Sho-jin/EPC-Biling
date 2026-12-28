@@ -1,4 +1,6 @@
-import { Controller, Post, Body, Get, UseGuards, Res, Req } from '@nestjs/common';
+import {
+  Controller, Post, Body, Get, UseGuards, Res, Req, UnauthorizedException,
+} from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentUser } from './decorators/current-user.decorator';
@@ -9,45 +11,59 @@ import { Request, Response } from 'express';
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
-  @Post('login')
-  async login(
-    @Body() body: { emailOrMobile: string; password: string },
-    @Res({ passthrough: true }) response: Response
-  ) {
-    const result = await this.authService.login(body.emailOrMobile, body.password);
-    
-    // Set HttpOnly refresh cookie per Blueprint Section 5.1
-    response.cookie('epc_refresh_token', result.tokens.refreshToken, {
+  private cookieOptions() {
+    const production = process.env.NODE_ENV === 'production';
+    return {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
+      secure: production,
+      sameSite: production ? 'none' as const : 'lax' as const,
       maxAge: 7 * 24 * 60 * 60 * 1000,
       path: '/api/v1/auth',
-    });
+    };
+  }
 
-    return result;
+  private cookieValue(req: Request, name: string): string | undefined {
+    const match = req.headers.cookie?.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+    return match ? decodeURIComponent(match[1]) : undefined;
+  }
+
+
+  @Post('login')
+  async login(@Body() body: { emailOrMobile: string; password: string }, @Req() req: Request, @Res({ passthrough: true }) response: Response) {
+    const result = await this.authService.login(body?.emailOrMobile, body?.password, {
+      userAgent: req.headers['user-agent'],
+      ipAddress: req.ip,
+    });
+    response.cookie('epc_refresh_token', result.tokens.refreshToken, this.cookieOptions());
+    return {
+      tokens: { accessToken: result.tokens.accessToken, expiresIn: result.tokens.expiresIn },
+      csrfToken: result.tokens.csrfToken,
+      user: result.user,
+    };
   }
 
   @Post('refresh')
-  async refresh(
-    @Body() body: { refreshToken?: string },
-    @Req() req: Request
-  ) {
-    let refreshToken = body?.refreshToken;
-    if (!refreshToken && req?.headers?.cookie) {
-      const match = req.headers.cookie.match(/(?:^|;\s*)epc_refresh_token=([^;]+)/);
-      if (match) refreshToken = decodeURIComponent(match[1]);
-    }
-    if (!refreshToken) {
-      throw new Error('Refresh token is required');
-    }
-    const newTokens = await this.authService.refreshTokens(refreshToken);
-    return newTokens;
+  async refresh(@Req() req: Request, @Res({ passthrough: true }) response: Response) {
+    const refreshToken = this.cookieValue(req, 'epc_refresh_token');
+    const csrfHeader = req.headers['x-csrf-token'];
+    const csrfToken = Array.isArray(csrfHeader) ? csrfHeader[0] : csrfHeader;
+    if (!refreshToken) throw new UnauthorizedException('Session expired. Please sign in again.');
+    const tokens = await this.authService.refreshTokens(refreshToken, csrfToken || '', {
+      userAgent: req.headers['user-agent'],
+      ipAddress: req.ip,
+    });
+    response.cookie('epc_refresh_token', tokens.refreshToken, this.cookieOptions());
+    return { accessToken: tokens.accessToken, expiresIn: tokens.expiresIn, csrfToken: tokens.csrfToken };
   }
 
   @Post('logout')
-  async logout(@Res({ passthrough: true }) response: Response) {
-    response.clearCookie('epc_refresh_token', { path: '/api/v1/auth' });
+  async logout(@Req() req: Request, @Res({ passthrough: true }) response: Response) {
+    const csrfHeader = req.headers['x-csrf-token'];
+    const csrfToken = Array.isArray(csrfHeader) ? csrfHeader[0] : csrfHeader;
+    await this.authService.revokeSession(this.cookieValue(req, 'epc_refresh_token'), csrfToken);
+    const options = this.cookieOptions();
+    delete (options as any).maxAge;
+    response.clearCookie('epc_refresh_token', options);
     return { success: true, message: 'Logged out successfully' };
   }
 
@@ -55,8 +71,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   async getProfile(@CurrentUser() user: TokenPayload) {
     const userRecord = await this.authService.validateUser(user.userId);
-    return {
-      user: userRecord,
-    };
+    if (!userRecord) throw new UnauthorizedException('User account is no longer active');
+    return { user: userRecord };
   }
 }

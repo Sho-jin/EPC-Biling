@@ -1,10 +1,12 @@
 import {
   Injectable,
   BadRequestException,
+  InternalServerErrorException,
   NotFoundException,
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
+import { UserRole } from '@epc-billflow/shared';
 import {
   S3Client,
   PutObjectCommand,
@@ -20,15 +22,50 @@ export class DocumentsService {
   private readonly bucketName = process.env.MINIO_BUCKET || 'epc-documents';
 
   constructor(private readonly databaseService: DatabaseService) {
+    const endpoint = process.env.S3_ENDPOINT;
+    const accessKeyId = process.env.MINIO_ROOT_USER;
+    const secretAccessKey = process.env.MINIO_ROOT_PASSWORD;
     this.s3Client = new S3Client({
-      endpoint: process.env.S3_ENDPOINT || 'http://localhost:9000',
+      ...(endpoint ? { endpoint } : {}),
       region: process.env.S3_REGION || 'us-east-1',
-      credentials: {
-        accessKeyId: process.env.MINIO_ROOT_USER || 'minio_admin',
-        secretAccessKey: process.env.MINIO_ROOT_PASSWORD || 'minio_secure_password_2026',
-      },
-      forcePathStyle: true,
+      ...(accessKeyId && secretAccessKey
+        ? { credentials: { accessKeyId, secretAccessKey } }
+        : {}),
+      forcePathStyle: Boolean(endpoint),
     });
+  }
+
+  private async assertBillAccess(
+    billId: string,
+    user: { userId: string; companyId: string; role: string }
+  ) {
+    const client = this.databaseService.getPool();
+    const result = await client.query(
+      `SELECT b.id, b.project_id, p.company_id
+       FROM bills b JOIN projects p ON p.id = b.project_id
+       WHERE b.id = $1 LIMIT 1`,
+      [billId]
+    );
+    if (result.rows.length === 0) throw new NotFoundException('Bill not found');
+    const bill = result.rows[0];
+    if (user.role === UserRole.SYSTEM_ADMIN) return true;
+    if (bill.company_id !== user.companyId) throw new NotFoundException('Bill not found');
+    // HQ Approvers need supporting documents for all bills in their company.
+    if (user.role === UserRole.COMPANY_ADMIN || user.role === UserRole.HQ_APPROVER) return true;
+    const assignment = await client.query(
+      `SELECT 1 FROM project_users WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+      [bill.project_id, user.userId]
+    );
+    if (assignment.rows.length === 0) throw new NotFoundException('Bill not found');
+    return true;
+  }
+
+  private async getDocumentBillId(documentId: string): Promise<string> {
+    const result = await this.databaseService.getPool().query(
+      `SELECT bill_id FROM documents WHERE id = $1 LIMIT 1`, [documentId]
+    );
+    if (result.rows.length === 0) throw new NotFoundException(`Document ${documentId} not found`);
+    return result.rows[0].bill_id;
   }
 
   /**
@@ -81,10 +118,20 @@ export class DocumentsService {
     revisionId: string | null,
     documentType: string,
     file: UploadFile,
-    user: { userId: string },
+    user: { userId: string; companyId: string; role: string },
     idempotencyKey?: string
   ) {
+    await this.assertBillAccess(billId, user);
     const client = this.databaseService.getPool();
+    if (revisionId) {
+      const revision = await client.query(
+        `SELECT 1 FROM bill_revisions WHERE id = $1 AND bill_id = $2 LIMIT 1`,
+        [revisionId, billId]
+      );
+      if (revision.rows.length === 0) {
+        throw new NotFoundException('Revision not found for the supplied bill');
+      }
+    }
     if (idempotencyKey) {
       const existing = await client.query(
         `SELECT response_body FROM idempotency_keys WHERE key = $1 AND user_id = $2`,
@@ -123,7 +170,10 @@ export class DocumentsService {
         })
       );
     } catch (err) {
-      this.logger.warn(`Failed S3 put (storage mock fallback): ${err}`);
+      this.logger.error(`S3 document upload failed for bill ${billId}: ${err}`);
+      throw new InternalServerErrorException(
+        'Document storage is unavailable. The document record was not created.'
+      );
     }
 
     // Store record in database
@@ -161,8 +211,10 @@ export class DocumentsService {
   async updateVerificationStatus(
     documentId: string,
     verificationStatus: string,
-    user: { userId: string }
+    user: { userId: string; companyId: string; role: string }
   ) {
+    const billId = await this.getDocumentBillId(documentId);
+    await this.assertBillAccess(billId, user);
     const allowed = ['PENDING', 'VERIFIED', 'INVALID', 'MISSING', 'REQUIRES_REPLACEMENT'];
     if (!allowed.includes(verificationStatus)) {
       throw new BadRequestException(`Invalid verification status: ${verificationStatus}`);
@@ -181,7 +233,9 @@ export class DocumentsService {
     return res.rows[0];
   }
 
-  async getSignedDownloadUrl(documentId: string): Promise<string> {
+  async getSignedDownloadUrl(documentId: string, user: { userId: string; companyId: string; role: string }): Promise<string> {
+    const billId = await this.getDocumentBillId(documentId);
+    await this.assertBillAccess(billId, user);
     const client = this.databaseService.getPool();
     const res = await client.query(`SELECT * FROM documents WHERE id = $1`, [documentId]);
     if (res.rows.length === 0) {
@@ -196,12 +250,14 @@ export class DocumentsService {
       });
       // 5-minute short-lived pre-signed URL per Blueprint Section 10
       return await getSignedUrl(this.s3Client, command, { expiresIn: 300 });
-    } catch {
-      return `/storage/${this.bucketName}/${doc.storage_key}?expires=300`;
+    } catch (err) {
+      this.logger.error(`Failed to create signed URL for document ${documentId}: ${err}`);
+      throw new InternalServerErrorException('Unable to generate a secure document download URL');
     }
   }
 
-  async listDocumentsForBill(billId: string) {
+  async listDocumentsForBill(billId: string, user: { userId: string; companyId: string; role: string }) {
+    await this.assertBillAccess(billId, user);
     const client = this.databaseService.getPool();
     const res = await client.query(
       `SELECT d.*, u.full_name as uploaded_by_name

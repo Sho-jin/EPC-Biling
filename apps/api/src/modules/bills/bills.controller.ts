@@ -18,15 +18,19 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { UserRole } from '@epc-billflow/shared';
 import { TokenPayload } from '../auth/auth.service';
+import { BillScopeGuard } from '../auth/guards/bill-scope.guard';
 
 @Controller('bills')
-@UseGuards(JwtAuthGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, RolesGuard, BillScopeGuard)
 export class BillsController {
   constructor(private readonly billsService: BillsService) {}
 
   @Get()
-  async listBills(@Query('status') status?: string) {
-    return this.billsService.listBills(status);
+  async listBills(
+    @Query('status') status: string | undefined,
+    @CurrentUser() user: TokenPayload
+  ) {
+    return this.billsService.listBills(status, user);
   }
 
   @Post()

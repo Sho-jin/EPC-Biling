@@ -59,13 +59,13 @@ export class DocumentsController {
   }
 
   @Get(':id/signed-url')
-  async getSignedUrl(@Param('id') documentId: string) {
-    const url = await this.documentsService.getSignedDownloadUrl(documentId);
+  async getSignedUrl(@Param('id') documentId: string, @CurrentUser() user: TokenPayload) {
+    const url = await this.documentsService.getSignedDownloadUrl(documentId, user);
     return { downloadUrl: url, expiresInSeconds: 300 };
   }
 
   @Get('bill/:billId')
-  async listForBill(@Param('billId') billId: string) {
-    return this.documentsService.listDocumentsForBill(billId);
+  async listForBill(@Param('billId') billId: string, @CurrentUser() user: TokenPayload) {
+    return this.documentsService.listDocumentsForBill(billId, user);
   }
 }

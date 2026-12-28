@@ -4,7 +4,6 @@ import { Search, Check, AlertTriangle, AlertCircle, RefreshCw } from 'lucide-rea
 import { api, isUuid } from '../../lib/api-client';
 import type { BoqItem } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
-import { DEMO_BOQ_ITEMS } from '../../lib/demo-data';
 
 interface Step2Props {
   draft: WizardDraft;
@@ -12,7 +11,7 @@ interface Step2Props {
 }
 
 export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => {
-  const { isAuthenticated, isDemoMode } = useAuth();
+  const { isAuthenticated } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [boqItems, setBoqItems] = useState<BoqItem[]>([]);
@@ -20,19 +19,12 @@ export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => 
   const [boqError, setBoqError] = useState<string | null>(null);
   const [boqAttempt, setBoqAttempt] = useState(0);
 
-  // Load BOQ items for the selected contract. Never substitute demo BOQ in authenticated mode.
+  // Load BOQ items for the selected contract from the authenticated API.
   useEffect(() => {
     let active = true;
 
     if (!draft.contractId) {
       setBoqItems([]);
-      setBoqError(null);
-      setLoadingBoq(false);
-      return () => { active = false; };
-    }
-
-    if (isDemoMode && !isAuthenticated) {
-      setBoqItems(DEMO_BOQ_ITEMS);
       setBoqError(null);
       setLoadingBoq(false);
       return () => { active = false; };
@@ -77,7 +69,7 @@ export const Step2BoqSelection: React.FC<Step2Props> = ({ draft, onChange }) => 
       });
 
     return () => { active = false; };
-  }, [draft.projectId, draft.contractId, isAuthenticated, isDemoMode, boqAttempt]);
+  }, [draft.projectId, draft.contractId, isAuthenticated, boqAttempt]);
 
   const selectedItemIds = new Set(draft.selectedItems.map((i) => i.boqItemId));
   const categories = ['ALL', ...Array.from(new Set(boqItems.map((b) => b.category || 'BOQ')))];

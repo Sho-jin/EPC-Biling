@@ -12,9 +12,10 @@ export class DatabaseService {
   public db: NodePgDatabase<typeof schema>;
 
   constructor() {
-    const rawConnectionString =
-      process.env.DATABASE_URL ||
-      'postgresql://epc_user:epc_secure_password_2026@localhost:5432/epc_billflow';
+    const rawConnectionString = process.env.DATABASE_URL;
+    if (!rawConnectionString) {
+      throw new Error('DATABASE_URL must be configured before starting the API');
+    }
 
     const parsedUrl = new URL(rawConnectionString);
     parsedUrl.searchParams.delete('sslmode');

@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Body, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Body, Param, UseGuards, BadRequestException } from '@nestjs/common';
 import { ProjectsService, CreateProjectDto, CreateContractDto } from './projects.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
@@ -19,9 +19,16 @@ export class ProjectsController {
     @Body() dto: CreateProjectDto,
     @CurrentUser() user: TokenPayload
   ) {
+    const companyId =
+      user.role === UserRole.SYSTEM_ADMIN ? dto.companyId : user.companyId;
+
+    if (!companyId) {
+      throw new BadRequestException('companyId is required when a System Admin creates a project');
+    }
+
     return this.projectsService.createProject({
       ...dto,
-      companyId: user.companyId,
+      companyId,
     });
   }
 

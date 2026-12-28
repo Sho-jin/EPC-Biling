@@ -37,7 +37,14 @@ describe('BillsService — Bill Lifecycle, Sequences & Idempotency', () => {
 
   describe('createDraftBill', () => {
     it('should acquire sequential bill number and clone active BOQ items into Revision 0', async () => {
-      // 1. INSERT bill
+      // 1. Validate project/contract tenant scope.
+      mockClient.query.mockResolvedValueOnce({
+        rows: [{ project_id: 'p-1', company_id: 'company-1', contract_id: 'c-1' }],
+      });
+      // 2. Validate the site user's project assignment.
+      mockClient.query.mockResolvedValueOnce({ rows: [{ '?column?': 1 }] });
+
+      // 3. INSERT bill
       mockClient.query.mockResolvedValueOnce({
         rows: [
           {
@@ -85,7 +92,7 @@ describe('BillsService — Bill Lifecycle, Sequences & Idempotency', () => {
           billingPeriodEnd: '2026-11-30',
           billDate: '2026-11-29',
         },
-        { userId: 'site-user-1' }
+        { userId: 'site-user-1', companyId: 'company-1', role: 'SITE_ENGINEER' }
       );
 
       expect(res.bill.bill_number).toBe('RA/001');
@@ -95,6 +102,28 @@ describe('BillsService — Bill Lifecycle, Sequences & Idempotency', () => {
         'c-1',
         BillType.RA
       );
+    });
+
+    it('should reject bill creation for a project in another company before allocating a number', async () => {
+      mockClient.query.mockResolvedValueOnce({
+        rows: [{ project_id: 'p-1', company_id: 'company-other', contract_id: 'c-1' }],
+      });
+
+      await expect(
+        service.createDraftBill(
+          {
+            projectId: 'p-1',
+            contractId: 'c-1',
+            billType: BillType.RA,
+            billingPeriodStart: '2026-11-01',
+            billingPeriodEnd: '2026-11-30',
+            billDate: '2026-11-29',
+          },
+          { userId: 'site-user-1', companyId: 'company-1', role: 'SITE_ENGINEER' }
+        )
+      ).rejects.toThrow('Cannot create a bill for another company');
+
+      expect(mockBillSequencesService.acquireNextBillNumber).not.toHaveBeenCalled();
     });
   });
 

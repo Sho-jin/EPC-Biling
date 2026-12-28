@@ -14,99 +14,45 @@ export function isUuid(value?: string | null): boolean {
   return Boolean(value && UUID_REGEX.test(value));
 }
 
-// ---------- Auth response contracts ----------
 export interface LoginResponse {
-  tokens: {
-    accessToken: string;
-    refreshToken?: string;
-    expiresIn?: number; // seconds
-  };
+  tokens: { accessToken: string; expiresIn?: number };
   user: any;
 }
-export interface RefreshResponse {
-  accessToken: string;
-  expiresIn?: number;
-}
-export interface MeResponse {
-  user: any;
-}
-
-// ---------- Domain response contracts ----------
-export interface Project {
-  id: string;
-  name: string;
-  projectCode?: string;
-}
-export interface Contract {
-  id: string;
-  name: string;
-  contractNo?: string;
-  title?: string;
-}
+export interface RefreshResponse { accessToken: string; expiresIn?: number; csrfToken: string; }
+export interface MeResponse { user: any; }
+export interface Project { id: string; name: string; projectCode?: string; }
+export interface Contract { id: string; name: string; contractNo?: string; title?: string; }
 export interface BoqItem {
-  boqItemId: string;
-  itemNo: string;
-  description: string;
-  unit: string;
-  contractRate: number;
-  contractQty: number;
-  previousCumulativeQty: number;
-  category: string;
+  boqItemId: string; itemNo: string; description: string; unit: string;
+  contractRate: number; contractQty: number; previousCumulativeQty: number; category: string;
 }
-export interface Measurement {
-  id: string;
-  rowVersion: number;
-  calculatedQty: number;
-}
-export interface DocumentMeta {
-  id: string;
-  filename: string;
-  url?: string;
-  storageKey?: string;
-}
-export interface BillSubmitResponse {
-  bill: any;
-  calculationSnapshot?: any;
-}
-export interface ApprovalItem {
-  id: string;
-  status: string;
-  [key: string]: any;
-}
+export interface Measurement { id: string; rowVersion: number; calculatedQty: number; }
+export interface DocumentMeta { id: string; filename: string; url?: string; storageKey?: string; }
+export interface BillSubmitResponse { bill: any; calculationSnapshot?: any; }
+export interface ApprovalItem { id: string; status: string; [key: string]: any; }
 export interface DashboardData {
-  totalBills?: number;
-  pendingApprovals?: number;
-  overdueBills?: number;
-  approvedBills?: number;
-  returnedBills?: number;
-  totalCertifiedPayable?: string | number;
-  totalPaid?: string | number;
-  outstandingReceivable?: string | number;
-  ageingBuckets?: Record<string, number>;
-  recentBills?: any[];
-  [key: string]: any;
+  totalBills?: number; pendingApprovals?: number; overdueBills?: number; approvedBills?: number;
+  returnedBills?: number; totalCertifiedPayable?: string | number; totalPaid?: string | number;
+  outstandingReceivable?: string | number; ageingBuckets?: Record<string, number>;
+  recentBills?: any[]; [key: string]: any;
 }
 
 export class ApiClient {
   private static token: string | null = localStorage.getItem('epc_access_token');
+  private static csrfToken: string | null = localStorage.getItem('epc_csrf_token');
   private static expiryTimestamp: number | null = null;
   private static refreshTimerId: ReturnType<typeof setTimeout> | null = null;
   private static unauthorizedListeners = new Set<() => void>();
 
   public static onUnauthorized(listener: () => void): () => void {
     this.unauthorizedListeners.add(listener);
-    return () => {
-      this.unauthorizedListeners.delete(listener);
-    };
+    return () => this.unauthorizedListeners.delete(listener);
   }
 
   public static setToken(token: string | null, expiresIn?: number) {
     this.token = token;
-    if (token) {
-      localStorage.setItem('epc_access_token', token);
-    } else {
-      localStorage.removeItem('epc_access_token');
-    }
+    if (token) localStorage.setItem('epc_access_token', token);
+    else localStorage.removeItem('epc_access_token');
     if (expiresIn) {
       this.expiryTimestamp = Date.now() + expiresIn * 1000;
       this.scheduleRefresh();
@@ -116,79 +62,53 @@ export class ApiClient {
     }
   }
 
-  public static getToken(): string | null {
-    return this.token;
+  public static getToken(): string | null { return this.token; }
+  public static setCsrfToken(token: string | null) {
+    this.csrfToken = token;
+    if (token) localStorage.setItem('epc_csrf_token', token);
+    else localStorage.removeItem('epc_csrf_token');
   }
-
   private static clearRefreshTimer() {
-    if (this.refreshTimerId) {
-      clearTimeout(this.refreshTimerId);
-      this.refreshTimerId = null;
-    }
+    if (this.refreshTimerId) { clearTimeout(this.refreshTimerId); this.refreshTimerId = null; }
   }
-
   private static scheduleRefresh() {
     this.clearRefreshTimer();
     if (!this.expiryTimestamp) return;
     const msUntilRefresh = this.expiryTimestamp - Date.now() - 60_000;
     if (msUntilRefresh <= 0) return;
     this.refreshTimerId = setTimeout(async () => {
-      try {
-        await ApiClient.refresh();
-      } catch {
-        ApiClient.handleUnauthenticated();
-      }
+      try { await ApiClient.refresh(); } catch { ApiClient.handleUnauthenticated(); }
     }, msUntilRefresh);
   }
-
   private static handleUnauthenticated() {
     this.setToken(null);
+    this.setCsrfToken(null);
     this.clearRefreshTimer();
     this.unauthorizedListeners.forEach((cb) => cb());
   }
 
   public static async request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-    const headers: Record<string, string> = {
-      ...(options.headers as Record<string, string>),
-    };
+    const headers: Record<string, string> = { ...(options.headers as Record<string, string>) };
+    if (this.token && !headers['Authorization']) headers['Authorization'] = `Bearer ${this.token}`;
+    if (!(options.body instanceof FormData) && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
 
-    if (this.token && !headers['Authorization']) {
-      headers['Authorization'] = `Bearer ${this.token}`;
+    const method = (options.method || 'GET').toUpperCase();
+    if (method === 'POST' && (endpoint === '/auth/refresh' || endpoint === '/auth/logout')) {
+      if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken;
     }
-
-    if (!(options.body instanceof FormData) && !headers['Content-Type']) {
-      headers['Content-Type'] = 'application/json';
-    }
-
     const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
-
     try {
-      const response = await fetch(url, {
-        ...options,
-        headers,
-      });
-
+      const response = await fetch(url, { ...options, headers, credentials: 'include' });
       if (response.status === 401) {
-        ApiClient.handleUnauthenticated();
-        const unauthErr: any = new Error('Unauthorized');
-        unauthErr.statusCode = 401;
-        throw unauthErr;
+        this.handleUnauthenticated();
+        const err: any = new Error('Unauthorized'); err.statusCode = 401; throw err;
       }
-
       if (!response.ok) {
-        let errorData: any = {};
-        try {
-          errorData = await response.json();
-        } catch {
-          errorData = { message: response.statusText };
-        }
-        const err: any = new Error(
-          errorData.message || `Request failed with status ${response.status}`
-        );
-        err.statusCode = response.status;
-        throw err;
+        let data: any = {};
+        try { data = await response.json(); } catch { data = { message: response.statusText }; }
+        const err: any = new Error(data.message || `Request failed with status ${response.status}`);
+        err.statusCode = response.status; throw err;
       }
-
       return (await response.json()) as T;
     } catch (err: any) {
       console.error(`API Error on [${options.method || 'GET'}] ${endpoint}:`, err);
@@ -196,172 +116,108 @@ export class ApiClient {
     }
   }
 
-  public static get<T>(endpoint: string) {
-    return this.request<T>(endpoint, { method: 'GET' });
-  }
+  public static get<T>(endpoint: string) { return this.request<T>(endpoint, { method: 'GET' }); }
   public static post<T>(endpoint: string, body?: any, customHeaders?: Record<string, string>) {
     return this.request<T>(endpoint, {
-      method: 'POST',
-      body: body instanceof FormData ? body : JSON.stringify(body),
-      headers: customHeaders,
+      method: 'POST', body: body instanceof FormData ? body : JSON.stringify(body), headers: customHeaders,
     });
   }
-  public static patch<T>(endpoint: string, body?: any) {
-    return this.request<T>(endpoint, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-  }
-  public static delete<T>(endpoint: string) {
-    return this.request<T>(endpoint, { method: 'DELETE' });
-  }
+  public static patch<T>(endpoint: string, body?: any) { return this.request<T>(endpoint, { method: 'PATCH', body: JSON.stringify(body) }); }
+  public static delete<T>(endpoint: string) { return this.request<T>(endpoint, { method: 'DELETE' }); }
 
   public static async downloadBlob(endpoint: string, fallbackFilename: string): Promise<void> {
     const headers: Record<string, string> = {};
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
     const url = endpoint.startsWith('http') ? endpoint : `${API_BASE}${endpoint}`;
-    const response = await fetch(url, { headers });
-    if (!response.ok) {
-      throw new Error(`Export failed with status ${response.status}`);
-    }
+    const response = await fetch(url, { headers, credentials: 'include' });
+    if (!response.ok) throw new Error(`Export failed with status ${response.status}`);
     const blob = await response.blob();
     const disposition = response.headers.get('Content-Disposition') || '';
     const match = disposition.match(/filename="?([^"]+)"?/i);
     const filename = match?.[1] || fallbackFilename;
-
     const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objectUrl;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objectUrl);
+    const a = document.createElement('a'); a.href = objectUrl; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(objectUrl);
   }
 
   public static async refresh(): Promise<void> {
     const res = await this.post<RefreshResponse>('/auth/refresh');
     if (res.accessToken) {
       this.setToken(res.accessToken, res.expiresIn);
-    } else {
-      throw new Error('Refresh failed: no access token');
-    }
+      this.setCsrfToken(res.csrfToken || null);
+    } else throw new Error('Refresh failed: no access token');
   }
 }
 
 export const api = {
   get: <T>(endpoint: string) => ApiClient.get<T>(endpoint),
-  post: <T>(endpoint: string, body?: any, customHeaders?: Record<string, string>) =>
-    ApiClient.post<T>(endpoint, body, customHeaders),
+  post: <T>(endpoint: string, body?: any, customHeaders?: Record<string, string>) => ApiClient.post<T>(endpoint, body, customHeaders),
   patch: <T>(endpoint: string, body?: any) => ApiClient.patch<T>(endpoint, body),
-
-  // Auth
   login: (emailOrMobile: string, password: string) =>
-    ApiClient.post<LoginResponse>('/auth/login', { emailOrMobile, password }).then((res) => {
+    ApiClient.post<LoginResponse & { csrfToken: string }>('/auth/login', { emailOrMobile, password }).then((res) => {
       ApiClient.setToken(res.tokens.accessToken, res.tokens.expiresIn);
+      ApiClient.setCsrfToken(res.csrfToken);
       return res;
     }),
   refresh: () => ApiClient.refresh(),
-  logout: () => ApiClient.post<any>('/auth/logout'),
+  logout: () => ApiClient.post<any>('/auth/logout').finally(() => {
+    ApiClient.setToken(null);
+    ApiClient.setCsrfToken(null);
+  }),
   me: () => ApiClient.get<MeResponse>('/auth/me'),
-
-  // Projects, contracts & BOQ
   getProjects: async (): Promise<Project[]> => {
     const rows = await ApiClient.get<any[]>('/projects');
-    return (rows || []).map((p) => ({
-      id: p.id,
-      name: p.name,
-      projectCode: p.project_code || p.projectCode,
-    }));
+    return (rows || []).map((p) => ({ id: p.id, name: p.name, projectCode: p.project_code || p.projectCode }));
   },
   getContracts: async (projectId: string): Promise<Contract[]> => {
     const rows = await ApiClient.get<any[]>(`/projects/${projectId}/contracts`);
-    return (rows || []).map((c) => ({
-      id: c.id,
-      name: c.title || c.name || c.contract_no || 'Contract',
-      contractNo: c.contract_no || c.contractNo,
-      title: c.title,
-    }));
+    return (rows || []).map((c) => ({ id: c.id, name: c.title || c.name || c.contract_no || 'Contract', contractNo: c.contract_no || c.contractNo, title: c.title }));
   },
   getBoq: async (projectId: string, contractId?: string): Promise<BoqItem[]> => {
-    const endpoint = contractId
-      ? `/projects/${projectId}/contracts/${contractId}/boq/cumulative-tracking`
-      : `/projects/${projectId}/boq`;
+    const endpoint = contractId ? `/projects/${projectId}/contracts/${contractId}/boq/cumulative-tracking` : `/projects/${projectId}/boq`;
     const rows = await ApiClient.get<any[]>(endpoint);
     return (rows || []).map((item) => ({
-      boqItemId: item.boqItemId || item.id,
-      itemNo: item.itemNo || item.item_no,
-      description: item.description,
-      unit: item.unit,
-      contractRate: Number(item.contractRate ?? item.rate ?? 0),
+      boqItemId: item.boqItemId || item.id, itemNo: item.itemNo || item.item_no, description: item.description,
+      unit: item.unit, contractRate: Number(item.contractRate ?? item.rate ?? 0),
       contractQty: Number(item.contractQty ?? item.contract_qty ?? 0),
       previousCumulativeQty: Number(item.previousCumulativeQty ?? item.previous_cumulative_qty ?? 0),
       category: item.category || 'BOQ',
     }));
   },
-
-  // Measurements
-  postMeasurement: (billItemId: string, payload: any) =>
-    ApiClient.post<Measurement>(`/bill-items/${billItemId}/measurements`, payload),
-  patchMeasurement: (billItemId: string, measurementId: string, payload: any) =>
-    ApiClient.patch<Measurement>(`/bill-items/${billItemId}/measurements/${measurementId}`, payload),
-  deleteMeasurement: (billItemId: string, measurementId: string, rowVersion: number) =>
-    ApiClient.delete<any>(`/bill-items/${billItemId}/measurements/${measurementId}?rowVersion=${encodeURIComponent(rowVersion)}`),
-
-  // Documents
+  postMeasurement: (billItemId: string, payload: any) => ApiClient.post<Measurement>(`/bill-items/${billItemId}/measurements`, payload),
+  patchMeasurement: (billItemId: string, measurementId: string, payload: any) => ApiClient.patch<Measurement>(`/bill-items/${billItemId}/measurements/${measurementId}`, payload),
+  deleteMeasurement: (billItemId: string, measurementId: string, rowVersion: number) => ApiClient.delete<any>(`/bill-items/${billItemId}/measurements/${measurementId}?rowVersion=${encodeURIComponent(rowVersion)}`),
   postDocument: (billId: string, formData: FormData, idempotencyKey?: string) => {
-    if (billId && !formData.get('billId')) {
-      formData.append('billId', billId);
-    }
-    if (!formData.get('documentType')) {
-      formData.append('documentType', 'SITE_PHOTOS');
-    }
-    return ApiClient.post<DocumentMeta>('/documents/upload', formData, {
-      'Idempotency-Key': idempotencyKey || crypto.randomUUID(),
-    });
+    if (billId && !formData.get('billId')) formData.append('billId', billId);
+    if (!formData.get('documentType')) formData.append('documentType', 'SITE_PHOTOS');
+    return ApiClient.post<DocumentMeta>('/documents/upload', formData, { 'Idempotency-Key': idempotencyKey || crypto.randomUUID() });
   },
-  getDocumentSignedUrl: (docId: string) =>
-    ApiClient.get<{ downloadUrl: string; expiresInSeconds: number }>(`/documents/${docId}/signed-url`),
-  updateDocumentVerification: (docId: string, verificationStatus: string) =>
-    ApiClient.patch<any>(`/documents/${docId}/verification`, { verificationStatus }),
-
-  // Bills, Revisions, Exports & Payments
+  getDocumentSignedUrl: (docId: string) => ApiClient.get<{ downloadUrl: string; expiresInSeconds: number }>(`/documents/${docId}/signed-url`),
+  updateDocumentVerification: (docId: string, verificationStatus: string) => ApiClient.patch<any>(`/documents/${docId}/verification`, { verificationStatus }),
   createDraftBill: (payload: any) => ApiClient.post<any>('/bills', payload),
-  updateBillItemPartRate: (billId: string, billItemId: string, partRatePct: number) =>
-    ApiClient.patch<any>(`/bills/${billId}/items/${billItemId}`, { partRatePct }),
-  getBills: (status?: string) =>
-    ApiClient.get<any[]>(status ? `/bills?status=${encodeURIComponent(status)}` : '/bills'),
+  updateBillItemPartRate: (billId: string, billItemId: string, partRatePct: number) => ApiClient.patch<any>(`/bills/${billId}/items/${billItemId}`, { partRatePct }),
+  getBills: (status?: string) => ApiClient.get<any[]>(status ? `/bills?status=${encodeURIComponent(status)}` : '/bills'),
   getBillDetails: (billId: string) => ApiClient.get<any>(`/bills/${billId}`),
   getBillRevisions: (billId: string) => ApiClient.get<any[]>(`/bills/${billId}/revisions`),
-  cloneBillRevision: (billId: string, correctionNote?: string) =>
-    ApiClient.post<any>(`/bills/${billId}/clone`, { correctionNote }),
-  submitBill: (billId: string, payload: any, idempotencyKey: string) =>
-    ApiClient.post<BillSubmitResponse>(`/bills/${billId}/submit`, payload, {
-      'Idempotency-Key': idempotencyKey,
-    }),
-  exportBillExcel: (billId: string, fallbackName = 'bill-abstract.xlsx') =>
-    ApiClient.downloadBlob(`/bills/${billId}/export/excel`, fallbackName),
-  exportBillPdf: (billId: string, fallbackName = 'bill-abstract.pdf') =>
-    ApiClient.downloadBlob(`/bills/${billId}/export/pdf`, fallbackName),
+  cloneBillRevision: (billId: string, correctionNote?: string) => ApiClient.post<any>(`/bills/${billId}/clone`, { correctionNote }),
+  submitBill: (billId: string, payload: any, idempotencyKey: string) => ApiClient.post<BillSubmitResponse>(`/bills/${billId}/submit`, payload, { 'Idempotency-Key': idempotencyKey }),
+  exportBillExcel: (billId: string, fallbackName = 'bill-abstract.xlsx') => ApiClient.downloadBlob(`/bills/${billId}/export/excel`, fallbackName),
+  exportBillPdf: (billId: string, fallbackName = 'bill-abstract.pdf') => ApiClient.downloadBlob(`/bills/${billId}/export/pdf`, fallbackName),
   getPayments: (billId: string) => ApiClient.get<any>(`/bills/${billId}/payments`),
-  recordPayment: (billId: string, payload: any) =>
-    ApiClient.post<any>(`/bills/${billId}/payments`, payload),
-
-  // HQ approvals, comments & revision diff
+  recordPayment: (billId: string, payload: any) => ApiClient.post<any>(`/bills/${billId}/payments`, payload),
   getApprovalsQueue: () => ApiClient.get<ApprovalItem[]>('/approvals/queue'),
-  getComments: (revisionId: string) => ApiClient.get<any[]>(`/approvals/${revisionId}/comments`),
+  // Compatibility helpers used by the current HQ review screens.
+  getComments: (revisionId: string): Promise<any[]> =>
+    ApiClient.get<any[]>(`/approvals/${revisionId}/comments`),
   postComment: (revisionId: string, comment: any) =>
     ApiClient.post<any>(`/approvals/${revisionId}/comments`, comment),
-  approveBill: (revisionId: string) => ApiClient.post<any>(`/approvals/${revisionId}/approve`),
+  approveBill: (revisionId: string) =>
+    ApiClient.post<any>(`/approvals/${revisionId}/approve`, {}),
   returnBill: (revisionId: string, payload: any) =>
     ApiClient.post<any>(`/approvals/${revisionId}/return`, payload),
   rejectBill: (revisionId: string, payload: any) =>
     ApiClient.post<any>(`/approvals/${revisionId}/reject`, payload),
   getRevisionDiff: (revIdA: string, revIdB: string) =>
     ApiClient.get<any[]>(`/approvals/${revIdA}/diff/${revIdB}`),
-
-  // Dashboard
   getDashboard: () => ApiClient.get<DashboardData>('/reports/dashboard'),
 };

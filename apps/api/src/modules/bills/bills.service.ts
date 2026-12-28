@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   Optional,
   Logger,
 } from '@nestjs/common';
@@ -9,7 +10,7 @@ import { DatabaseService } from '../../database/database.service';
 import { BillSequencesService } from './bill-sequences.service';
 import { CalculationsService } from '../calculations/calculations.service';
 import { RevisionsService } from '../revisions/revisions.service';
-import { BillStatus, BillType, DeductionRuleInput } from '@epc-billflow/shared';
+import { BillStatus, BillType, DeductionRuleInput, UserRole } from '@epc-billflow/shared';
 import Decimal from 'decimal.js';
 import * as ExcelJS from 'exceljs';
 
@@ -37,8 +38,42 @@ export class BillsService {
    * Concurrency-safe creation of new Bill Draft.
    * Acquires row-level sequence lock and clones BOQ items into Revision 0.
    */
-  async createDraftBill(dto: CreateBillDto, user: { userId: string }) {
-    // 1. Acquire concurrency-safe sequential bill number
+  async createDraftBill(
+    dto: CreateBillDto,
+    user: { userId: string; companyId: string; role: string }
+  ) {
+    // Validate project, contract, tenant and project assignment before allocating a bill number.
+    const pool = this.databaseService.getPool();
+    const scope = await pool.query(
+      `SELECT p.id AS project_id, p.company_id, c.id AS contract_id
+       FROM projects p
+       JOIN contracts c ON c.project_id = p.id
+       WHERE p.id = $1 AND c.id = $2
+       LIMIT 1`,
+      [dto.projectId, dto.contractId]
+    );
+    if (scope.rows.length === 0) {
+      throw new NotFoundException('Project or contract not found for the supplied combination');
+    }
+    const project = scope.rows[0];
+    if (user.role !== UserRole.SYSTEM_ADMIN && project.company_id !== user.companyId) {
+      throw new ForbiddenException('Cannot create a bill for another company');
+    }
+    if (
+      user.role !== UserRole.SYSTEM_ADMIN &&
+      user.role !== UserRole.COMPANY_ADMIN &&
+      user.role !== UserRole.HQ_APPROVER
+    ) {
+      const assignment = await pool.query(
+        `SELECT 1 FROM project_users WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+        [dto.projectId, user.userId]
+      );
+      if (assignment.rows.length === 0) {
+        throw new ForbiddenException('You are not assigned to this project');
+      }
+    }
+
+    // 1. Acquire concurrency-safe sequential bill number only after scope validation.
     const { formattedBillNumber } = await this.billSequencesService.acquireNextBillNumber(
       dto.projectId,
       dto.contractId,
@@ -379,14 +414,33 @@ export class BillsService {
   /**
    * Lists bills with optional status filter
    */
-  async listBills(status?: string) {
+  async listBills(status: string | undefined, user: { userId: string; companyId: string; role: string }) {
     const pool = this.databaseService.getPool();
     const params: any[] = [];
-    let whereClause = '';
+    const conditions: string[] = [];
+
+    if (user.role !== UserRole.SYSTEM_ADMIN) {
+      params.push(user.companyId);
+      conditions.push(`p.company_id = $${params.length}`);
+    }
+
+    if (
+      user.role !== UserRole.SYSTEM_ADMIN &&
+      user.role !== UserRole.COMPANY_ADMIN &&
+      user.role !== UserRole.HQ_APPROVER
+    ) {
+      params.push(user.userId);
+      conditions.push(`EXISTS (
+        SELECT 1 FROM project_users pu
+        WHERE pu.project_id = b.project_id AND pu.user_id = $${params.length}
+      )`);
+    }
+
     if (status) {
       params.push(status);
-      whereClause = 'WHERE b.status = $1';
+      conditions.push(`b.status = $${params.length}`);
     }
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const query = `
       SELECT
         b.*,

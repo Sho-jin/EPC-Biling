@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import { WizardDraft, deleteDraftFromIDB } from '../../lib/idb';
 import { api, ApiClient, isUuid } from '../../lib/api-client';
-import { useAuth } from '../../context/AuthContext';
-import { DEMO_PROJECTS, DEMO_CONTRACTS, getDemoBills, upsertDemoBill } from '../../lib/demo-data';
 import { MANDATORY_CHECKLIST } from './Step4DocumentsEvidence';
 import { AlertTriangle, Send, FileCheck, CheckCircle2 } from 'lucide-react';
 import { Button } from '../../components/ui/button';
@@ -13,7 +11,6 @@ interface Step5Props {
 }
 
 export const Step5ReviewSubmit: React.FC<Step5Props> = ({ draft, onSubmitSuccess }) => {
-  const { user, isAuthenticated } = useAuth();
   const [submitting, setSubmitting] = useState(false);
   const [declared, setDeclared] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -58,88 +55,23 @@ export const Step5ReviewSubmit: React.FC<Step5Props> = ({ draft, onSubmitSuccess
     const idempotencyKey = `bill-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
     try {
-      if (isAuthenticated) {
-        if (!ApiClient.getToken() || !isUuid(draft.serverBillId)) {
-          throw new Error('This authenticated bill has no server draft. Return to Step 2, prepare the server bill, and then submit.');
-        }
-        if (draft.selectedItems.some((item) => !isUuid(item.serverBillItemId))) {
-          throw new Error('One or more selected BOQ items are not linked to server bill items. Return to Step 2 and synchronize the draft.');
-        }
-        if (draft.documents.some((document) => document.syncStatus !== 'SYNCED')) {
-          throw new Error('Some documents are not synchronized with the server. Retry their uploads before submission.');
-        }
-        const serverBillId = draft.serverBillId;
-        if (!serverBillId) throw new Error('Missing server bill ID.');
-        const res = await api.submitBill(serverBillId, {}, idempotencyKey);
-        await deleteDraftFromIDB(draft.id);
-        onSubmitSuccess(res);
-        return;
+      if (!ApiClient.getToken()) {
+        throw new Error('Your session is not authenticated. Sign in again before submitting this bill.');
       }
-
-      // Explicit demo-mode submission only. Authenticated sessions never fall back to local demo storage.
-      const existingBills = getDemoBills();
-      const seqNum = String(existingBills.length + 1).padStart(3, '0');
-      const billNumber = draft.billNumber || `${draft.billType}/${seqNum}`;
-      const projectObj = DEMO_PROJECTS.find((p) => p.id === draft.projectId);
-      const contractObj = (DEMO_CONTRACTS[draft.projectId] || []).find(
-        (c) => c.id === draft.contractId
-      );
-      const demoId = draft.serverBillId || `bill-demo-${Date.now()}`;
-
-      upsertDemoBill({
-        billId: demoId,
-        currentRevisionId: `rev-${demoId}-${draft.revisionNumber ?? 0}`,
-        billNumber,
-        billType: draft.billType,
-        status: 'SUBMITTED',
-        projectId: draft.projectId,
-        projectName: projectObj?.name || 'EPC Project',
-        projectCode: projectObj?.projectCode || 'EPC-01',
-        contractId: draft.contractId,
-        contractNo: contractObj?.contractNo || contractObj?.name || 'CONTRACT-01',
-        createdByName: user?.fullName || 'Rajesh Sharma (Site Engineer)',
-        creatorId: user?.id || '11111111-1111-1111-1111-111111111111',
-        revisionNumber: draft.revisionNumber ?? 0,
-        submittedAt: new Date().toISOString(),
-        billingPeriodStart: draft.billingPeriodStart,
-        billingPeriodEnd: draft.billingPeriodEnd,
-        billDate: draft.billDate,
-        workValuePreGst: totalWorkValuePreGst,
-        outputGstAmount: outputGst,
-        grossBillAmount,
-        totalDeductions,
-        netPayableAmount: netPayable,
-        paidAmount: 0,
-        ageingDays: 0,
-        items: itemizedRows.map((r) => ({
-          boqItemId: r.boqItemId,
-          itemNo: r.itemNo,
-          description: r.description,
-          unit: r.unit,
-          contractRate: r.contractRate,
-          partRatePct: r.partRatePct,
-          previousCumulativeQty: r.previousCumulativeQty,
-          currentQty: r.currentQty,
-          amount: r.amount,
-          measurements: r.measurements,
-        })),
-        documents: draft.documents.map((d) => ({
-          id: d.id,
-          documentType: d.documentType,
-          fileName: d.fileName,
-          fileSize: d.fileSize,
-          verificationStatus: 'PENDING',
-          meta: `Size: ${(d.fileSize / 1024).toFixed(1)} KB • Uploaded via Wizard`,
-        })),
-        comments: [],
-        payments: [],
-      });
-
+      const serverBillId = draft.serverBillId;
+      if (typeof serverBillId !== 'string' || !isUuid(serverBillId)) {
+        throw new Error('This bill has no valid server draft. Return to Step 2 and prepare the server bill before submitting.');
+      }
+      if (draft.selectedItems.some((item) => !isUuid(item.serverBillItemId))) {
+        throw new Error('One or more selected BOQ items are not linked to server bill items. Return to Step 2 and synchronize the draft.');
+      }
+      if (draft.documents.some((document) => document.syncStatus !== 'SYNCED')) {
+        throw new Error('Some documents are not synchronized with the server. Retry their uploads before submission.');
+      }
+      const res = await api.submitBill(serverBillId, {}, idempotencyKey);
       await deleteDraftFromIDB(draft.id);
-      onSubmitSuccess({
-        bill: { id: demoId, billNumber, status: 'SUBMITTED' },
-        calculationSnapshot: { netPayableAmount: netPayable.toFixed(2) },
-      });
+      onSubmitSuccess(res);
+      return;
     } catch (err: any) {
       setSubmitError(err?.message ?? 'Bill submission failed');
     } finally {

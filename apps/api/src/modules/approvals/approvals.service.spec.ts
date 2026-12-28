@@ -9,6 +9,7 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
   let mockDatabaseService: any;
   let mockRevisionsService: any;
   let mockClient: any;
+  const scopedUser = (userId: string) => ({ userId, companyId: 'company-1', role: 'COMPANY_ADMIN' });
 
   beforeEach(() => {
     mockClient = {
@@ -32,7 +33,9 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
       const creatorUserId = 'user-creator-123';
       const revisionId = 'rev-1';
 
-      mockClient.query.mockResolvedValueOnce({
+      mockClient.query
+        .mockResolvedValueOnce({ rows: [{ id: 'bill-1', project_id: 'project-1', company_id: 'company-1' }] })
+        .mockResolvedValueOnce({
         rows: [
           {
             id: revisionId,
@@ -48,10 +51,10 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
 
       // Approver is the SAME user as creator
       await expect(
-        service.approveBill(revisionId, { userId: creatorUserId })
+        service.approveBill(revisionId, scopedUser(creatorUserId))
       ).rejects.toThrow(ForbiddenException);
 
-      expect(mockClient.query).toHaveBeenCalledTimes(1);
+      expect(mockClient.query).toHaveBeenCalledTimes(2);
     });
 
     it('should approve the bill successfully when approver is distinct from creator', async () => {
@@ -61,6 +64,7 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
       const billId = 'bill-1';
 
       mockClient.query
+        .mockResolvedValueOnce({ rows: [{ id: billId, project_id: 'project-1', company_id: 'company-1' }] })
         .mockResolvedValueOnce({
           rows: [
             {
@@ -80,18 +84,21 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
         }) // UPDATE bills
         .mockResolvedValueOnce({ rows: [] }); // INSERT audit_logs
 
-      const result = await service.approveBill(revisionId, { userId: approverUserId });
+      const result = await service.approveBill(revisionId, scopedUser(approverUserId));
 
       expect(result.success).toBe(true);
       expect(result.bill.status).toBe(BillStatus.APPROVED);
-      expect(mockClient.query).toHaveBeenCalledTimes(4);
+      expect(mockClient.query).toHaveBeenCalledTimes(5);
     });
   });
 
   describe('Return Bill & Resubmission Flow', () => {
     it('should require a mandatory correction note when returning a bill', async () => {
+      mockClient.query.mockResolvedValueOnce({
+        rows: [{ id: 'bill-1', project_id: 'project-1', company_id: 'company-1' }],
+      });
       await expect(
-        service.returnBill('rev-1', '', { userId: 'hq-user-1' })
+        service.returnBill('rev-1', '', scopedUser('hq-user-1'))
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -101,6 +108,7 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
       const returnNote = 'Discrepancy in measurement chainage 12+400';
 
       mockClient.query
+        .mockResolvedValueOnce({ rows: [{ id: billId, project_id: 'project-1', company_id: 'company-1' }] })
         .mockResolvedValueOnce({
           rows: [
             {
@@ -122,13 +130,13 @@ describe('ApprovalsService — Separation of Duties & State Controls', () => {
         clonedMeasurementsCount: 12,
       });
 
-      const result = await service.returnBill(revisionId, returnNote, { userId: 'hq-user-1' });
+      const result = await service.returnBill(revisionId, returnNote, scopedUser('hq-user-1'));
 
       expect(result.newRevision.revision_number).toBe(1);
       expect(mockRevisionsService.cloneToNextRevision).toHaveBeenCalledWith(
         revisionId,
         returnNote,
-        { userId: 'hq-user-1' }
+        scopedUser('hq-user-1')
       );
     });
   });

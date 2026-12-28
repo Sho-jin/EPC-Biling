@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
 import Decimal from 'decimal.js';
+import { UserRole } from '@epc-billflow/shared';
 
 @Injectable()
 export class ReportsService {
@@ -8,7 +9,7 @@ export class ReportsService {
 
   constructor(private readonly databaseService: DatabaseService) {}
 
-  async getDashboardMetrics() {
+  async getDashboardMetrics(user: { userId: string; companyId: string; role: string }) {
     const pool = this.databaseService.getPool();
 
     const billsRes = await pool.query(`
@@ -32,14 +33,20 @@ export class ReportsService {
       LEFT JOIN contracts c ON b.contract_id = c.id
       LEFT JOIN users u ON b.created_by = u.id
       LEFT JOIN bill_revisions br ON b.current_revision_id = br.id
+      WHERE ($1 = $2 OR p.company_id = $3)
+        AND ($1 IN ($2, $4) OR EXISTS (
+          SELECT 1 FROM project_users pu
+          WHERE pu.project_id = b.project_id AND pu.user_id = $5
+        ))
       ORDER BY b.updated_at DESC
-    `);
+    `, [user.role, UserRole.SYSTEM_ADMIN, user.companyId, UserRole.COMPANY_ADMIN, user.userId]);
 
     const paymentsRes = await pool.query(`
       SELECT record_id AS bill_id, new_values
       FROM audit_logs
       WHERE table_name = 'bills' AND action = 'PAYMENT_RECORDED'
-    `);
+        AND record_id = ANY($1::uuid[])
+    `, [billsRes.rows.map((row) => row.id)]);
 
     const paidByBill = new Map<string, Decimal>();
     let totalPaid = new Decimal(0);

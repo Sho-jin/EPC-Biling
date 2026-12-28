@@ -6,6 +6,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
+import { UserRole } from '@epc-billflow/shared';
 import { RevisionsService } from '../revisions/revisions.service';
 import {
   BillStatus,
@@ -31,7 +32,7 @@ export class ApprovalsService {
   /**
    * Retrieves HQ Approval Queue: bills in SUBMITTED or UNDER_REVIEW status
    */
-  async getApprovalQueue() {
+  async getApprovalQueue(user: { userId: string; companyId: string; role: string }) {
     const client = this.databaseService.getPool();
     const query = `
       SELECT 
@@ -58,10 +59,48 @@ export class ApprovalsService {
       JOIN users u ON b.created_by = u.id
       JOIN bill_revisions br ON b.current_revision_id = br.id
       WHERE b.status IN ('SUBMITTED', 'UNDER_REVIEW')
+        AND ($1 = $2 OR p.company_id = $3)
+        AND ($1 IN ($2, $4, $6) OR EXISTS (
+          SELECT 1 FROM project_users pu
+          WHERE pu.project_id = b.project_id AND pu.user_id = $5
+        ))
       ORDER BY br.submitted_at ASC
     `;
-    const res = await client.query(query);
+    const res = await client.query(query, [
+      user.role, UserRole.SYSTEM_ADMIN, user.companyId, UserRole.COMPANY_ADMIN, user.userId,
+      UserRole.HQ_APPROVER
+    ]);
     return res.rows;
+  }
+
+  async assertRevisionAccess(
+    revisionId: string,
+    user: { userId: string; companyId: string; role: string }
+  ) {
+    const client = this.databaseService.getPool();
+    const result = await client.query(
+      `SELECT b.id, b.project_id, p.company_id
+       FROM bill_revisions br
+       JOIN bills b ON b.id = br.bill_id
+       JOIN projects p ON p.id = b.project_id
+       WHERE br.id = $1 LIMIT 1`,
+      [revisionId]
+    );
+    if (result.rows.length === 0) throw new NotFoundException(`Revision ${revisionId} not found`);
+    const bill = result.rows[0];
+    if (user.role === UserRole.SYSTEM_ADMIN) return true;
+    if (bill.company_id !== user.companyId) {
+      throw new ForbiddenException('Access denied: revision belongs to another company');
+    }
+    if (user.role === UserRole.COMPANY_ADMIN || user.role === UserRole.HQ_APPROVER) return true;
+    const assignment = await client.query(
+      `SELECT 1 FROM project_users WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+      [bill.project_id, user.userId]
+    );
+    if (assignment.rows.length === 0) {
+      throw new ForbiddenException('Access denied: you are not assigned to this project');
+    }
+    return true;
   }
 
   /**
@@ -70,8 +109,9 @@ export class ApprovalsService {
   async addComment(
     revisionId: string,
     dto: CreateReviewCommentDto,
-    user: { userId: string }
+    user: { userId: string; companyId: string; role: string }
   ) {
+    await this.assertRevisionAccess(revisionId, user);
     if (!dto.comment || dto.comment.trim().length === 0) {
       throw new BadRequestException('Review comment text cannot be empty');
     }
@@ -97,7 +137,8 @@ export class ApprovalsService {
   /**
    * Lists review comments for a bill revision
    */
-  async getComments(revisionId: string) {
+  async getComments(revisionId: string, user: { userId: string; companyId: string; role: string }) {
+    await this.assertRevisionAccess(revisionId, user);
     const client = this.databaseService.getPool();
     const res = await client.query(
       `SELECT rc.*, u.full_name AS author_name
@@ -114,7 +155,8 @@ export class ApprovalsService {
    * Internal HQ Approval
    * Enforces creator != approver separation of duties per Blueprint Section 1.4 & 4.3
    */
-  async approveBill(revisionId: string, user: { userId: string }) {
+  async approveBill(revisionId: string, user: { userId: string; companyId: string; role: string }) {
+    await this.assertRevisionAccess(revisionId, user);
     return this.databaseService.withTransaction(async (client) => {
       // 1. Fetch revision & parent bill
       const revRes = await client.query(
@@ -166,7 +208,8 @@ export class ApprovalsService {
    * Returns a bill for site corrections
    * Transitions state to RETURNED and generates editable Revision N+1
    */
-  async returnBill(revisionId: string, returnNote: string, user: { userId: string }) {
+  async returnBill(revisionId: string, returnNote: string, user: { userId: string; companyId: string; role: string }) {
+    await this.assertRevisionAccess(revisionId, user);
     if (!returnNote || returnNote.trim().length === 0) {
       throw new BadRequestException('Mandatory correction note is required when returning a bill');
     }
@@ -229,7 +272,8 @@ export class ApprovalsService {
   /**
    * Permanently rejects a bill
    */
-  async rejectBill(revisionId: string, reason: string, user: { userId: string }) {
+  async rejectBill(revisionId: string, reason: string, user: { userId: string; companyId: string; role: string }) {
+    await this.assertRevisionAccess(revisionId, user);
     if (!reason || reason.trim().length === 0) {
       throw new BadRequestException('Mandatory rejection reason is required');
     }

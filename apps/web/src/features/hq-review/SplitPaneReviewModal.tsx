@@ -100,7 +100,7 @@ export const SplitPaneReviewModal: React.FC<SplitPaneProps> = ({
         }
       })
       .catch(() => {
-        // ignore in demo mode
+        // The optional preview request may fail; retain document metadata for review.
       });
   }, [bill.currentRevisionId, isAuthenticated]);
 
@@ -215,7 +215,7 @@ export const SplitPaneReviewModal: React.FC<SplitPaneProps> = ({
       try {
         await api.updateDocumentVerification(docId, nextStatus);
       } catch {
-        // ignore in demo mode
+        // The optional preview request may fail; retain document metadata for review.
       }
     }
   };
@@ -404,7 +404,7 @@ export const SplitPaneReviewModal: React.FC<SplitPaneProps> = ({
                     </a>
                   ) : (
                     <p className="text-[11px] text-blue-700">
-                      Signed object-storage preview active in demo inspection container.
+                      A file preview is not currently available. Document metadata is shown above.
                     </p>
                   )}
                 </div>

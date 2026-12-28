@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { LoginPage } from './components/LoginPage';
 import { Navbar, NavTab } from './components/Navbar';
 import { WizardContainer } from './features/wizard/WizardContainer';
 import { DraftsListView } from './features/drafts/DraftsListView';
@@ -11,6 +12,7 @@ import { WizardDraft, saveDraftToIDB } from './lib/idb';
 import { BillType } from '@epc-billflow/shared';
 
 function AppContent() {
+  const { user, isAuthenticated, isLoading } = useAuth();
   const [currentTab, setCurrentTab] = useState<NavTab>('wizard');
   const [activeDraft, setActiveDraft] = useState<WizardDraft | null>(null);
 
@@ -93,6 +95,12 @@ function AppContent() {
     setActiveDraft(revDraft);
     setCurrentTab('wizard');
   };
+
+  if (isLoading) {
+    return <div className="min-h-screen flex items-center justify-center bg-slate-100 text-sm text-slate-600">Checking your secure session…</div>;
+  }
+
+  if (!isAuthenticated || !user) return <LoginPage />;
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col pb-20 xl:pb-6 selection:bg-blue-100 selection:text-blue-900">
