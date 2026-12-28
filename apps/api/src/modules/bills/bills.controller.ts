@@ -1,6 +1,7 @@
 import {
   Controller,
   Post,
+  Patch,
   Get,
   Param,
   Body,
@@ -60,6 +61,17 @@ export class BillsController {
     @CurrentUser() user: TokenPayload
   ) {
     return this.billsService.cloneLatestRevision(id, correctionNote, user);
+  }
+
+  @Patch(':id/items/:billItemId')
+  @Roles(UserRole.SITE_ENGINEER, UserRole.PROJECT_MANAGER, UserRole.COMPANY_ADMIN)
+  async updateBillItemPartRate(
+    @Param('id') billId: string,
+    @Param('billItemId') billItemId: string,
+    @Body('partRatePct') partRatePct: number,
+    @CurrentUser() user: TokenPayload
+  ) {
+    return this.billsService.updateBillItemPartRate(billId, billItemId, partRatePct, user);
   }
 
   @Post(':id/submit')

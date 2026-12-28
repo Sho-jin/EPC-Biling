@@ -13,6 +13,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
   const [activeItemIndex, setActiveItemIndex] = useState(0);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [syncingRow, setSyncingRow] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   if (draft.selectedItems.length === 0) {
     return (
@@ -30,17 +31,25 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
   const shouldCallApi =
     import.meta.env.MODE === 'test' || Boolean(ApiClient.getToken?.() && draft.serverBillId);
 
-  const updateItemPartRate = (partRate: number) => {
+  const updateItemPartRate = async (partRate: number) => {
     const clamped = Math.max(0, Math.min(100, Number.isNaN(partRate) ? 0 : partRate));
+    if (shouldCallApi && draft.serverBillId) {
+      try {
+        const billItemId = currentItem.serverBillItemId || (import.meta.env.MODE === 'test' ? currentItem.boqItemId : undefined);
+        if (!billItemId || !currentItem.serverBillItemId) throw new Error('This BOQ item is not linked to a server bill item. Return to Step 2 and synchronize the draft.');
+        await api.updateBillItemPartRate(draft.serverBillId, billItemId, clamped);
+      } catch (error: any) {
+        setSyncError(error?.message || 'Could not save the certified part-rate to the server.');
+        return;
+      }
+    }
     const updated = [...draft.selectedItems];
-    updated[activeItemIndex] = {
-      ...currentItem,
-      partRatePct: clamped,
-    };
+    updated[activeItemIndex] = { ...currentItem, partRatePct: clamped };
     onChange({ selectedItems: updated });
   };
 
   const addMeasurementRow = async (sign: number = 1) => {
+    setSyncError(null);
     const newMeas = {
       id: `meas-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       sign,
@@ -58,8 +67,10 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
     if (shouldCallApi) {
       setSyncingRow(true);
       try {
-        const saved = await api.postMeasurement(currentItem.boqItemId, newMeas);
-        const serverMeas = { ...newMeas, id: saved.id, rowVersion: saved.rowVersion };
+        const billItemId = currentItem.serverBillItemId || (import.meta.env.MODE === 'test' ? currentItem.boqItemId : undefined);
+        if (!billItemId) throw new Error('This bill item is not linked to a server draft. Return to Step 2 and continue again.');
+        const saved: any = await api.postMeasurement(billItemId, newMeas);
+        const serverMeas = { ...newMeas, id: saved.id, rowVersion: Number(saved.rowVersion ?? saved.row_version ?? 1), calculatedQty: Number(saved.calculatedQty ?? saved.calculated_qty ?? newMeas.calculatedQty) };
         const updated = [...draft.selectedItems];
         updated[activeItemIndex] = {
           ...currentItem,
@@ -68,7 +79,8 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
         onChange({ selectedItems: updated });
         return;
       } catch (e: any) {
-        console.error('Failed to add measurement', e);
+        setSyncError(e?.message || 'Measurement could not be saved to the server.');
+        return;
       } finally {
         setSyncingRow(false);
       }
@@ -83,6 +95,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
   };
 
   const updateMeasurementRow = async (measId: string, updates: any) => {
+    setSyncError(null);
     const existing = currentItem.measurements.find((m) => m.id === measId);
     if (!existing) return;
     const merged = { ...existing, ...updates };
@@ -95,14 +108,17 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
 
     if (shouldCallApi) {
       try {
-        const saved = await api.patchMeasurement(currentItem.boqItemId, measId, merged);
-        merged.rowVersion = saved.rowVersion;
+        const billItemId = currentItem.serverBillItemId || (import.meta.env.MODE === 'test' ? currentItem.boqItemId : undefined);
+        if (!billItemId) throw new Error('This bill item is not linked to a server draft.');
+        const saved: any = await api.patchMeasurement(billItemId, measId, merged);
+        merged.rowVersion = Number(saved.rowVersion ?? saved.row_version ?? (existing.rowVersion || 1) + 1);
       } catch (e: any) {
         if (e?.statusCode === 409 || (e?.message && e.message.includes('409'))) {
           setConflictError('Conflict detected (409). Please reload measurements.');
           return;
         }
-        console.error('Failed to update measurement', e);
+        setSyncError(e?.message || 'Measurement update failed. The local value was not changed.');
+        return;
       }
     } else {
       merged.rowVersion = (existing.rowVersion || 1) + 1;
@@ -124,6 +140,7 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
           onChange({
             selectedItems: details.items.map((item: any) => ({
               boqItemId: item.boq_item_id,
+              serverBillItemId: item.id,
               itemNo: item.snapshot_item_no,
               description: item.snapshot_desc,
               unit: item.snapshot_unit,
@@ -153,12 +170,22 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
     setConflictError(null);
   };
 
-  const deleteMeasurementRow = (measId: string) => {
+  const deleteMeasurementRow = async (measId: string) => {
+    setSyncError(null);
+    const measurement = currentItem.measurements.find((m) => m.id === measId);
+    if (!measurement) return;
+    if (shouldCallApi) {
+      try {
+        const billItemId = currentItem.serverBillItemId || (import.meta.env.MODE === 'test' ? currentItem.boqItemId : undefined);
+        if (!billItemId) throw new Error('This bill item is not linked to a server draft.');
+        await api.deleteMeasurement(billItemId, measId, measurement.rowVersion);
+      } catch (error: any) {
+        setSyncError(error?.message || 'Measurement could not be deleted from the server.');
+        return;
+      }
+    }
     const updated = [...draft.selectedItems];
-    updated[activeItemIndex] = {
-      ...currentItem,
-      measurements: currentItem.measurements.filter((m) => m.id !== measId),
-    };
+    updated[activeItemIndex] = { ...currentItem, measurements: currentItem.measurements.filter((m) => m.id !== measId) };
     onChange({ selectedItems: updated });
   };
 
@@ -184,6 +211,13 @@ export const Step3MeasurementBook: React.FC<Step3Props> = ({ draft, onChange }) 
           </button>
         ))}
       </div>
+
+      {syncError && (
+        <div role="alert" className="bg-rose-50 border border-rose-200 text-rose-800 p-3 rounded-lg text-xs flex items-center justify-between gap-2">
+          <span>{syncError}</span>
+          <Button size="sm" variant="outline" onClick={() => setSyncError(null)}>Dismiss</Button>
+        </div>
+      )}
 
       {/* Conflict alert */}
       {conflictError && (

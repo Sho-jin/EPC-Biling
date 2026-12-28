@@ -58,38 +58,25 @@ export const Step5ReviewSubmit: React.FC<Step5Props> = ({ draft, onSubmitSuccess
     const idempotencyKey = `bill-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
     try {
-      if (isAuthenticated && ApiClient.getToken() && isUuid(draft.projectId) && isUuid(draft.contractId)) {
-        let targetBillId = draft.serverBillId;
-        if (!targetBillId || !isUuid(targetBillId)) {
-          const created = await api.createDraftBill({
-            projectId: draft.projectId,
-            contractId: draft.contractId,
-            billType: draft.billType,
-            billingPeriodStart: draft.billingPeriodStart,
-            billingPeriodEnd: draft.billingPeriodEnd,
-            billDate: draft.billDate,
-          });
-          targetBillId = created?.bill?.id;
+      if (isAuthenticated) {
+        if (!ApiClient.getToken() || !isUuid(draft.serverBillId)) {
+          throw new Error('This authenticated bill has no server draft. Return to Step 2, prepare the server bill, and then submit.');
         }
-        if (targetBillId) {
-          const payload = {
-            projectId: draft.projectId,
-            contractId: draft.contractId,
-            billType: draft.billType,
-            billingPeriodStart: draft.billingPeriodStart,
-            billingPeriodEnd: draft.billingPeriodEnd,
-            billDate: draft.billDate,
-            items: draft.selectedItems,
-            documents: draft.documents,
-          };
-          const res = await api.submitBill(targetBillId, payload, idempotencyKey);
-          await deleteDraftFromIDB(draft.id);
-          onSubmitSuccess(res);
-          return;
+        if (draft.selectedItems.some((item) => !isUuid(item.serverBillItemId))) {
+          throw new Error('One or more selected BOQ items are not linked to server bill items. Return to Step 2 and synchronize the draft.');
         }
+        if (draft.documents.some((document) => document.syncStatus !== 'SYNCED')) {
+          throw new Error('Some documents are not synchronized with the server. Retry their uploads before submission.');
+        }
+        const serverBillId = draft.serverBillId;
+        if (!serverBillId) throw new Error('Missing server bill ID.');
+        const res = await api.submitBill(serverBillId, {}, idempotencyKey);
+        await deleteDraftFromIDB(draft.id);
+        onSubmitSuccess(res);
+        return;
       }
 
-      // Offline Demo submission — persist to Demo Queue & clear local draft
+      // Explicit demo-mode submission only. Authenticated sessions never fall back to local demo storage.
       const existingBills = getDemoBills();
       const seqNum = String(existingBills.length + 1).padStart(3, '0');
       const billNumber = draft.billNumber || `${draft.billType}/${seqNum}`;

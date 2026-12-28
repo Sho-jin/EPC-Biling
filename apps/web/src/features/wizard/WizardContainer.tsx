@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { WizardDraft, saveDraftToIDB, getDraftFromIDB } from '../../lib/idb';
+import { api, ApiClient, isUuid } from '../../lib/api-client';
+import { useAuth } from '../../context/AuthContext';
 import { Step1ProjectDetails } from './Step1ProjectDetails';
 import { Step2BoqSelection } from './Step2BoqSelection';
 import { Step3MeasurementBook } from './Step3MeasurementBook';
@@ -49,6 +51,8 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
   const [lastSaved, setLastSaved] = useState<string | null>(null);
   const [submittedBill, setSubmittedBill] = useState<any | null>(null);
   const [stepError, setStepError] = useState<string | null>(null);
+  const [preparingBill, setPreparingBill] = useState(false);
+  const { isAuthenticated } = useAuth();
 
   // Load draft from IndexedDB on mount unless an explicit initialDraft was provided
   useEffect(() => {
@@ -88,7 +92,9 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
     });
   };
 
-  const handleNextStep = () => {
+  const handleNextStep = async () => {
+    if (preparingBill) return;
+
     if (currentStep === 1) {
       if (!draft.projectId || !draft.contractId) {
         setStepError('Please select both a Project Scope and a Contract Agreement before continuing.');
@@ -103,10 +109,148 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
         return;
       }
     }
-    if (currentStep === 2 && draft.selectedItems.length === 0) {
-      setStepError('Select at least one BOQ item to record measurements in Step 3.');
-      return;
+
+    if (currentStep === 2) {
+      if (draft.selectedItems.length === 0) {
+        setStepError('Select at least one BOQ item to record measurements in Step 3.');
+        return;
+      }
+
+      // A real authenticated bill must exist on the server before measurements are entered.
+      if (isAuthenticated) {
+        if (!ApiClient.getToken() || !isUuid(draft.projectId) || !isUuid(draft.contractId)) {
+          setStepError('A valid authenticated project and contract are required before recording measurements.');
+          return;
+        }
+
+        setPreparingBill(true);
+        setStepError(null);
+        try {
+          let billId = draft.serverBillId;
+          if (!billId || !isUuid(billId)) {
+            const created = await api.createDraftBill({
+              projectId: draft.projectId,
+              contractId: draft.contractId,
+              billType: draft.billType,
+              billingPeriodStart: draft.billingPeriodStart,
+              billingPeriodEnd: draft.billingPeriodEnd,
+              billDate: draft.billDate,
+            });
+            billId = created?.bill?.id;
+            if (billId && isUuid(billId)) {
+              // Persist the server ID immediately so a later network failure cannot create a duplicate bill on retry.
+              const createdDraft: WizardDraft = { ...draft, serverBillId: billId, updatedAt: new Date().toISOString() };
+              setDraft(createdDraft);
+              await saveDraftToIDB(createdDraft);
+            }
+          }
+          if (!billId || !isUuid(billId)) {
+            throw new Error('The server did not return a valid bill ID. The draft was not advanced.');
+          }
+
+          const details = await api.getBillDetails(billId);
+          const serverItems: any[] = details?.items || [];
+          if (serverItems.length === 0) {
+            throw new Error('The server bill has no BOQ bill items. Check the contract BOQ before continuing.');
+          }
+
+          const syncedItems = draft.selectedItems.map((item) => ({ ...item, measurements: [...item.measurements] }));
+          for (let itemIndex = 0; itemIndex < draft.selectedItems.length; itemIndex += 1) {
+            const localItem = draft.selectedItems[itemIndex];
+            const serverItem = serverItems.find((item) =>
+              String(item.boq_item_id || item.boqItemId) === String(localItem.boqItemId)
+            );
+            if (!serverItem?.id) {
+              throw new Error(`BOQ item ${localItem.itemNo} was not found in the server bill. Recheck the selected contract BOQ.`);
+            }
+
+            const serverMeasurements = Array.isArray(serverItem.measurements) ? serverItem.measurements : [];
+            const measurements: WizardDraft['selectedItems'][number]['measurements'] = serverMeasurements.map((m: any) => ({
+              id: m.id,
+              sign: Number(m.sign),
+              description: m.description || '',
+              chainageOrLocation: m.chainage_or_location ?? m.chainageOrLocation ?? '',
+              numberUnits: Number(m.number_units ?? m.numberUnits ?? 1),
+              length: m.length == null ? undefined : Number(m.length),
+              width: m.width == null ? undefined : Number(m.width),
+              heightOrDepth: (m.height_or_depth ?? m.heightOrDepth) == null ? undefined : Number(m.height_or_depth ?? m.heightOrDepth),
+              calculatedQty: Number(m.calculated_qty ?? m.calculatedQty ?? 0),
+              formulaTemplate: m.formula_template ?? m.formulaTemplate,
+              rowVersion: Number(m.row_version ?? m.rowVersion ?? 1),
+            }));
+            const knownMeasurementIds = new Set(measurements.map((measurement) => measurement.id));
+            const migratedMeasurementsByLocalId = new Map<string, WizardDraft['selectedItems'][number]['measurements'][number]>();
+
+            // Migrate local-only rows from drafts created before server drafts were created at Step 3.
+            // Persist after every successful row so a retry can continue without duplicating completed rows.
+            for (const localMeasurement of localItem.measurements) {
+              if (knownMeasurementIds.has(localMeasurement.id)) continue;
+              const saved: any = await api.postMeasurement(serverItem.id, {
+                sign: localMeasurement.sign,
+                description: localMeasurement.description,
+                chainageOrLocation: localMeasurement.chainageOrLocation,
+                numberUnits: localMeasurement.numberUnits,
+                length: localMeasurement.length,
+                width: localMeasurement.width,
+                heightOrDepth: localMeasurement.heightOrDepth,
+                formulaTemplate: localMeasurement.formulaTemplate,
+              });
+              const syncedMeasurement = {
+                ...localMeasurement,
+                id: saved.id,
+                rowVersion: Number(saved.rowVersion ?? saved.row_version ?? 1),
+                calculatedQty: Number(saved.calculatedQty ?? saved.calculated_qty ?? localMeasurement.calculatedQty),
+              };
+              measurements.push(syncedMeasurement);
+              knownMeasurementIds.add(syncedMeasurement.id);
+              migratedMeasurementsByLocalId.set(localMeasurement.id, syncedMeasurement);
+              const partiallyMigratedRows = localItem.measurements.map((localRow) =>
+                migratedMeasurementsByLocalId.get(localRow.id) || measurements.find((serverRow) => serverRow.id === localRow.id) || localRow
+              );
+              syncedItems[itemIndex] = {
+                ...localItem,
+                serverBillItemId: serverItem.id,
+                measurements: partiallyMigratedRows,
+              };
+              const partialDraft: WizardDraft = {
+                ...draft,
+                serverBillId: billId,
+                selectedItems: syncedItems,
+                updatedAt: new Date().toISOString(),
+              };
+              setDraft(partialDraft);
+              await saveDraftToIDB(partialDraft);
+            }
+
+            syncedItems[itemIndex] = {
+              ...localItem,
+              serverBillItemId: serverItem.id,
+              partRatePct: Number(serverItem.part_rate_pct ?? serverItem.partRatePct ?? localItem.partRatePct),
+              previousCumulativeQty: Number(serverItem.previous_qty ?? serverItem.previousCumulativeQty ?? localItem.previousCumulativeQty),
+              measurements,
+            };
+          }
+
+
+          const nextDraft: WizardDraft = {
+            ...draft,
+            serverBillId: billId,
+            serverRevisionId: details?.currentRevision?.id || details?.current_revision_id || draft.serverRevisionId,
+            billNumber: details?.bill?.bill_number || details?.bill?.billNumber || draft.billNumber,
+            selectedItems: syncedItems,
+            updatedAt: new Date().toISOString(),
+          };
+          setDraft(nextDraft);
+          await saveDraftToIDB(nextDraft);
+        } catch (error: any) {
+          setStepError(error?.message || 'Could not prepare the server bill. Your local draft has been preserved.');
+          return;
+        } finally {
+          setPreparingBill(false);
+        }
+      }
     }
+
     setStepError(null);
     setCurrentStep((prev) => Math.min(5, prev + 1));
   };
@@ -192,6 +336,7 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
             return (
               <button
                 key={s.step}
+                disabled={s.step > currentStep || preparingBill}
                 onClick={() => {
                   setStepError(null);
                   setCurrentStep(s.step);
@@ -252,9 +397,10 @@ export const WizardContainer: React.FC<WizardContainerProps> = ({
             <Button
               variant="primary"
               onClick={handleNextStep}
+              disabled={preparingBill}
               className="flex items-center space-x-1.5 text-xs"
             >
-              <span>Next Step</span>
+              <span>{preparingBill ? 'Preparing server bill…' : 'Next Step'}</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           )}

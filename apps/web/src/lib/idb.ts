@@ -15,6 +15,7 @@ export interface WizardDraft {
   billDate: string;
   selectedItems: Array<{
     boqItemId: string;
+    serverBillItemId?: string;
     itemNo: string;
     description: string;
     unit: string;

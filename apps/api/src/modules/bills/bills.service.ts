@@ -141,6 +141,53 @@ export class BillsService {
     });
   }
 
+
+  /**
+   * Updates the certified part-rate on a bill item in the current editable revision.
+   * All monetary values are recalculated server-side using Decimal.
+   */
+  async updateBillItemPartRate(billId: string, billItemId: string, partRatePct: number, user: { userId: string }) {
+    if (partRatePct === undefined || partRatePct === null || !Number.isFinite(Number(partRatePct))) {
+      throw new BadRequestException('partRatePct must be a valid number.');
+    }
+    const pct = new Decimal(partRatePct);
+    if (!pct.isFinite() || pct.lt(0) || pct.gt(100)) {
+      throw new BadRequestException('partRatePct must be a number between 0 and 100.');
+    }
+
+    return this.databaseService.withTransaction(async (client) => {
+      const itemRes = await client.query(
+        `SELECT bi.*, b.status AS bill_status, b.current_revision_id, br.id AS revision_id
+         FROM bill_items bi
+         JOIN bill_revisions br ON br.id = bi.bill_revision_id
+         JOIN bills b ON b.id = br.bill_id
+         WHERE b.id = $1 AND bi.id = $2 AND br.id = b.current_revision_id
+         FOR UPDATE OF b, bi`,
+        [billId, billItemId]
+      );
+      if (itemRes.rows.length === 0) throw new NotFoundException('Bill item not found in the current bill revision.');
+      const item = itemRes.rows[0];
+      if (![BillStatus.DRAFT, BillStatus.RETURNED].includes(item.bill_status)) {
+        throw new BadRequestException(`Cannot edit a bill item while bill is ${item.bill_status}.`);
+      }
+
+      const certifiedRate = new Decimal(item.contract_rate).mul(pct).div(100);
+      const currentAmount = new Decimal(item.current_qty || 0).mul(certifiedRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const updated = await client.query(
+        `UPDATE bill_items
+         SET part_rate_pct = $1, certified_rate = $2, current_amount = $3
+         WHERE id = $4 RETURNING *`,
+        [pct.toFixed(4), certifiedRate.toFixed(4), currentAmount.toFixed(2), billItemId]
+      );
+      await client.query(
+        `INSERT INTO audit_logs (table_name, record_id, action, old_values, new_values, user_id)
+         VALUES ('bill_items', $1, 'PART_RATE_UPDATED', $2, $3, $4)`,
+        [billItemId, JSON.stringify({ partRatePct: item.part_rate_pct, certifiedRate: item.certified_rate }), JSON.stringify({ partRatePct: pct.toFixed(4), certifiedRate: certifiedRate.toFixed(4) }), user.userId]
+      );
+      return updated.rows[0];
+    });
+  }
+
   /**
    * Retrieves complete bill details including current revision, items, and measurements
    */
@@ -222,6 +269,27 @@ export class BillsService {
          WHERE bi.bill_revision_id = $1`,
         [revision.id]
       );
+
+      // Never submit a bill whose displayed/local MB quantities were not persisted on the server.
+      const reconciliation = await client.query(
+        `SELECT bi.id, bi.current_qty,
+                COALESCE(SUM(m.calculated_qty), 0) AS measured_qty
+         FROM bill_items bi
+         LEFT JOIN measurements m ON m.bill_item_id = bi.id
+         WHERE bi.bill_revision_id = $1
+         GROUP BY bi.id, bi.current_qty`,
+        [revision.id]
+      );
+      const hasPositiveQuantity = reconciliation.rows.some((row) => new Decimal(row.measured_qty).gt(0));
+      if (!hasPositiveQuantity) {
+        throw new BadRequestException('Cannot submit this bill: no server-saved measurement quantities were found.');
+      }
+      const inconsistentItem = reconciliation.rows.find((row) =>
+        new Decimal(row.current_qty || 0).minus(row.measured_qty || 0).abs().gt('0.0001')
+      );
+      if (inconsistentItem) {
+        throw new BadRequestException(`Cannot submit this bill: measurement totals do not reconcile for bill item ${inconsistentItem.id}. Reload the Measurement Book and try again.`);
+      }
 
       // 4. Load contract deduction rules
       const rulesRes = await client.query(

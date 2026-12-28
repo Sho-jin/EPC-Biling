@@ -307,6 +307,8 @@ export const api = {
     ApiClient.post<Measurement>(`/bill-items/${billItemId}/measurements`, payload),
   patchMeasurement: (billItemId: string, measurementId: string, payload: any) =>
     ApiClient.patch<Measurement>(`/bill-items/${billItemId}/measurements/${measurementId}`, payload),
+  deleteMeasurement: (billItemId: string, measurementId: string, rowVersion: number) =>
+    ApiClient.delete<any>(`/bill-items/${billItemId}/measurements/${measurementId}?rowVersion=${encodeURIComponent(rowVersion)}`),
 
   // Documents
   postDocument: (billId: string, formData: FormData, idempotencyKey?: string) => {
@@ -327,6 +329,8 @@ export const api = {
 
   // Bills, Revisions, Exports & Payments
   createDraftBill: (payload: any) => ApiClient.post<any>('/bills', payload),
+  updateBillItemPartRate: (billId: string, billItemId: string, partRatePct: number) =>
+    ApiClient.patch<any>(`/bills/${billId}/items/${billItemId}`, { partRatePct }),
   getBills: (status?: string) =>
     ApiClient.get<any[]>(status ? `/bills?status=${encodeURIComponent(status)}` : '/bills'),
   getBillDetails: (billId: string) => ApiClient.get<any>(`/bills/${billId}`),
