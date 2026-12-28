@@ -118,11 +118,41 @@ describe('AuthService session security', () => {
 
   it('revokes the server-side session on logout', async () => {
     const tokens = makeToken();
+
+    db.__pool.query.mockResolvedValueOnce({
+      rows: [{ id: tokens.sessionId }],
+      rowCount: 1,
+    });
+
     await service.revokeSession(tokens.refreshToken, tokens.csrfToken);
-    const pool = db.__pool;
-    expect(pool.query).toHaveBeenCalledTimes(1);
-    expect(pool.query.mock.calls[0][0]).toContain("revoke_reason = COALESCE(revoke_reason, 'LOGOUT')");
-    expect(pool.query.mock.calls[0][1]).toEqual([tokens.sessionId, payload.userId]);
+
+    expect(db.__pool.query).toHaveBeenCalledTimes(1);
+    expect(db.__pool.query.mock.calls[0][0]).toContain('RETURNING id');
+    expect(db.__pool.query.mock.calls[0][1]).toEqual([
+      tokens.sessionId,
+      payload.userId,
+    ]);
+  });
+
+  it('rejects logout with an invalid refresh token', async () => {
+    await expect(
+      service.revokeSession('invalid-refresh-token', 'csrf-token'),
+    ).rejects.toThrow('Invalid or expired refresh token');
+
+    expect(db.__pool.query).not.toHaveBeenCalled();
+  });
+
+  it('rejects logout when no matching database session exists', async () => {
+    const tokens = makeToken();
+
+    db.__pool.query.mockResolvedValueOnce({
+      rows: [],
+      rowCount: 0,
+    });
+
+    await expect(
+      service.revokeSession(tokens.refreshToken, tokens.csrfToken),
+    ).rejects.toThrow('could not be found or revoked');
   });
 
   it('rejects logout with an invalid CSRF token and does not revoke the session', async () => {

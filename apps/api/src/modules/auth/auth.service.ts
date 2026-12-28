@@ -193,21 +193,43 @@ export class AuthService {
     return outcome.tokens;
   }
 
+
+
   async revokeSession(refreshToken?: string, csrfToken?: string): Promise<void> {
-    if (!refreshToken) return;
-    let payload: TokenPayload;
-    try { payload = this.verifyRefreshToken(refreshToken); } catch { return; }
+    if (!refreshToken) {
+      throw new UnauthorizedException('No active refresh session was provided');
+    }
+
+    const payload = this.verifyRefreshToken(refreshToken);
+
     const expectedCsrf = Buffer.from(payload.csrf || '');
     const suppliedCsrf = Buffer.from(csrfToken || '');
-    if (!expectedCsrf.length || expectedCsrf.length !== suppliedCsrf.length || !timingSafeEqual(expectedCsrf, suppliedCsrf)) {
+
+    if (
+      !expectedCsrf.length ||
+      expectedCsrf.length !== suppliedCsrf.length ||
+      !timingSafeEqual(expectedCsrf, suppliedCsrf)
+    ) {
       throw new UnauthorizedException('CSRF validation failed');
     }
-    await this.databaseService.getPool().query(
-      `UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, NOW()), revoke_reason = COALESCE(revoke_reason, 'LOGOUT')
-       WHERE id = $1 AND user_id = $2`,
+
+    const result = await this.databaseService.getPool().query(
+      `UPDATE auth_sessions
+       SET revoked_at = COALESCE(revoked_at, NOW()),
+           revoke_reason = COALESCE(revoke_reason, 'LOGOUT')
+       WHERE id = $1 AND user_id = $2
+       RETURNING id`,
       [payload.sid, payload.userId]
     );
+
+    if (result.rowCount !== 1) {
+      throw new UnauthorizedException(
+        'The refresh session could not be found or revoked'
+      );
+    }
   }
+
+
 
   async validateUser(userId: string) {
     const client = this.databaseService.getPool();
