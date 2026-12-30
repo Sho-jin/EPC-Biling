@@ -66,6 +66,13 @@ export const DashboardsView: React.FC = () => {
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [savingPayment, setSavingPayment] = useState(false);
+  // Keep the same idempotency key for an unchanged payment attempt, including retries
+  // after a timeout or a lost response. A changed payload is a new logical attempt.
+  const [paymentAttempt, setPaymentAttempt] = useState<{
+    billId: string;
+    fingerprint: string;
+    idempotencyKey: string;
+  } | null>(null);
 
   const loadMetrics = async () => {
     setLoading(true);
@@ -153,11 +160,38 @@ export const DashboardsView: React.FC = () => {
     setPaymentError(null);
     try {
       if (isAuthenticated && !paymentModalBill.billId.startsWith('bill-')) {
-        await api.recordPayment(paymentModalBill.billId, {
+        // Freeze an auto-generated reference before constructing the fingerprint so
+        // retries submit exactly the same request body and idempotency key.
+        const referenceNo = paymentRef.trim() || `UTR-${Date.now()}`;
+        if (!paymentRef.trim()) setPaymentRef(referenceNo);
+
+        const fingerprint = JSON.stringify({
+          billId: paymentModalBill.billId,
           amount: amt,
           paymentMode,
-          referenceNo: paymentRef || `UTR-${Date.now()}`,
+          referenceNo,
         });
+        const idempotencyKey =
+          paymentAttempt?.billId === paymentModalBill.billId &&
+          paymentAttempt.fingerprint === fingerprint
+            ? paymentAttempt.idempotencyKey
+            : crypto.randomUUID();
+
+        setPaymentAttempt({
+          billId: paymentModalBill.billId,
+          fingerprint,
+          idempotencyKey,
+        });
+
+        await api.recordPayment(
+          paymentModalBill.billId,
+          {
+            amount: amt,
+            paymentMode,
+            referenceNo,
+          },
+          idempotencyKey,
+        );
       } else {
         const bills = getDemoBills();
         const updated = bills.map((b) => {
@@ -185,6 +219,7 @@ export const DashboardsView: React.FC = () => {
       setPaymentModalBill(null);
       setPaymentAmount('');
       setPaymentRef('');
+      setPaymentAttempt(null);
       await loadMetrics();
     } catch (err: any) {
       setPaymentError(err?.message || 'Failed to record partial payment');
@@ -413,8 +448,11 @@ export const DashboardsView: React.FC = () => {
               </h4>
               <button
                 type="button"
-                onClick={() => setPaymentModalBill(null)}
-                className="text-slate-400 hover:text-slate-700"
+                onClick={() => {
+                  if (!savingPayment) setPaymentModalBill(null);
+                }}
+                disabled={savingPayment}
+                className="text-slate-400 hover:text-slate-700 disabled:opacity-50"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -491,7 +529,13 @@ export const DashboardsView: React.FC = () => {
               </div>
 
               <div className="flex justify-end space-x-2 pt-2">
-                <Button type="button" size="sm" variant="outline" onClick={() => setPaymentModalBill(null)}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingPayment}
+                  onClick={() => setPaymentModalBill(null)}
+                >
                   Cancel
                 </Button>
                 <Button type="submit" size="sm" variant="primary" disabled={savingPayment}>

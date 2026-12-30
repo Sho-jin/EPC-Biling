@@ -102,8 +102,21 @@ export class BillsController {
   async recordPayment(
     @Param('id') id: string,
     @Body() body: { amount: number | string; paymentMode?: string; referenceNo?: string; paymentDate?: string; remarks?: string },
+    @Headers('idempotency-key') idempotencyKey: string,
     @CurrentUser() user: TokenPayload
   ) {
-    return this.billsService.recordPayment(id, body, user);
+    return this.billsService.recordPayment(id, body, user, idempotencyKey);
+  }
+
+  @Post(':id/payments/:paymentId/reversals')
+  @Roles(UserRole.ACCOUNTS_EXECUTIVE, UserRole.HQ_APPROVER, UserRole.COMPANY_ADMIN, UserRole.MANAGEMENT)
+  async reversePayment(
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() body: { amount: number | string; reason: string },
+    @Headers('idempotency-key') idempotencyKey: string,
+    @CurrentUser() user: TokenPayload
+  ) {
+    return this.billsService.reversePayment(id, paymentId, body, user, idempotencyKey);
   }
 }

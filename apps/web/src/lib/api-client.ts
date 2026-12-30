@@ -203,7 +203,16 @@ export const api = {
   exportBillExcel: (billId: string, fallbackName = 'bill-abstract.xlsx') => ApiClient.downloadBlob(`/bills/${billId}/export/excel`, fallbackName),
   exportBillPdf: (billId: string, fallbackName = 'bill-abstract.pdf') => ApiClient.downloadBlob(`/bills/${billId}/export/pdf`, fallbackName),
   getPayments: (billId: string) => ApiClient.get<any>(`/bills/${billId}/payments`),
-  recordPayment: (billId: string, payload: any) => ApiClient.post<any>(`/bills/${billId}/payments`, payload),
+  recordPayment: (
+    billId: string,
+    payload: any,
+    idempotencyKey: string = crypto.randomUUID()
+  ) => ApiClient.post<any>(
+    `/bills/${billId}/payments`,
+    payload,
+    { 'Idempotency-Key': idempotencyKey }
+  ),
+  reversePayment: (billId: string, paymentId: string, payload: { amount: number | string; reason: string }, idempotencyKey : string = crypto.randomUUID()) => ApiClient.post<any>(`/bills/${billId}/payments/${paymentId}/reversals`, payload, { 'Idempotency-Key': idempotencyKey }),
   getApprovalsQueue: () => ApiClient.get<ApprovalItem[]>('/approvals/queue'),
   // Compatibility helpers used by the current HQ review screens.
   getComments: (revisionId: string): Promise<any[]> =>

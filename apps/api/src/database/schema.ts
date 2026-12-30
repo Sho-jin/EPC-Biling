@@ -12,6 +12,7 @@ import {
   jsonb,
   primaryKey,
   unique,
+  uniqueIndex,
   check,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -165,6 +166,8 @@ export const bills = pgTable('bills', {
   billType: varchar('bill_type', { length: 30 }).notNull(),
   billNumber: varchar('bill_number', { length: 50 }).notNull(),
   status: varchar('status', { length: 40 }).notNull().default('DRAFT'),
+  // Exact workflow state to restore when all payments are reversed. Null for legacy payments.
+  paymentOriginStatus: varchar('payment_origin_status', { length: 40 }),
   billingPeriodStart: date('billing_period_start').notNull(),
   billingPeriodEnd: date('billing_period_end').notNull(),
   billDate: date('bill_date').notNull(),
@@ -298,3 +301,53 @@ export const auditLogs = pgTable('audit_logs', {
   userId: uuid('user_id').references(() => users.id),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+
+// 17. Payment Ledger (financial source of truth; audit_logs remains the audit trail)
+export const payments = pgTable(
+  'payments',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    billId: uuid('bill_id').notNull().references(() => bills.id, { onDelete: 'restrict' }),
+    companyId: uuid('company_id').notNull().references(() => companies.id, { onDelete: 'restrict' }),
+    amount: numeric('amount', { precision: 18, scale: 2 }).notNull(),
+    paymentMode: text('payment_mode').notNull(),
+    referenceNo: text('reference_no').notNull(),
+    paymentDate: date('payment_date').notNull(),
+    remarks: text('remarks').notNull().default(''),
+    recordedBy: uuid('recorded_by').references(() => users.id, { onDelete: 'restrict' }),
+    idempotencyKey: varchar('idempotency_key', { length: 128 }),
+    sourceAuditLogId: uuid('source_audit_log_id').unique().references(() => auditLogs.id, { onDelete: 'restrict' }),
+    legacyPayload: jsonb('legacy_payload').notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('payments_amount_positive', sql`${table.amount} > 0`),
+    check('payments_payment_mode_nonempty', sql`length(trim(${table.paymentMode})) > 0`),
+    check('payments_reference_nonempty', sql`length(trim(${table.referenceNo})) > 0`),
+    uniqueIndex('payments_idempotency_key_unique')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+  ]
+);
+
+// 18. Payment Reversals (append-only compensating transactions)
+export const paymentReversals = pgTable(
+  'payment_reversals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    paymentId: uuid('payment_id').notNull().references(() => payments.id, { onDelete: 'restrict' }),
+    amount: numeric('amount', { precision: 18, scale: 2 }).notNull(),
+    reason: text('reason').notNull(),
+    reversedBy: uuid('reversed_by').notNull().references(() => users.id, { onDelete: 'restrict' }),
+    idempotencyKey: varchar('idempotency_key', { length: 128 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('payment_reversals_amount_positive', sql`${table.amount} > 0`),
+    check('payment_reversals_reason_nonempty', sql`length(trim(${table.reason})) > 0`),
+    uniqueIndex('payment_reversals_idempotency_key_unique')
+      .on(table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} IS NOT NULL`),
+  ]
+);

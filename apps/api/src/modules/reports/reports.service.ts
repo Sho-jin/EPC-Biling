@@ -34,29 +34,37 @@ export class ReportsService {
       LEFT JOIN users u ON b.created_by = u.id
       LEFT JOIN bill_revisions br ON b.current_revision_id = br.id
       WHERE ($1 = $2 OR p.company_id = $3)
-        AND ($1 IN ($2, $4) OR EXISTS (
+        AND ($1 IN ($2, $4, $5) OR EXISTS (
           SELECT 1 FROM project_users pu
-          WHERE pu.project_id = b.project_id AND pu.user_id = $5
+          WHERE pu.project_id = b.project_id AND pu.user_id = $6
         ))
       ORDER BY b.updated_at DESC
-    `, [user.role, UserRole.SYSTEM_ADMIN, user.companyId, UserRole.COMPANY_ADMIN, user.userId]);
+    `, [user.role, UserRole.SYSTEM_ADMIN, user.companyId, UserRole.COMPANY_ADMIN, UserRole.HQ_APPROVER, user.userId]);
 
     const paymentsRes = await pool.query(`
-      SELECT record_id AS bill_id, new_values
-      FROM audit_logs
-      WHERE table_name = 'bills' AND action = 'PAYMENT_RECORDED'
-        AND record_id = ANY($1::uuid[])
+      SELECT paid.bill_id,
+             paid.amount - COALESCE(reversed.amount, 0) AS net_paid
+      FROM (
+        SELECT bill_id, SUM(amount) AS amount
+        FROM payments
+        WHERE bill_id = ANY($1::uuid[])
+        GROUP BY bill_id
+      ) paid
+      LEFT JOIN (
+        SELECT p.bill_id, SUM(r.amount) AS amount
+        FROM payments p
+        JOIN payment_reversals r ON r.payment_id = p.id
+        WHERE p.bill_id = ANY($1::uuid[])
+        GROUP BY p.bill_id
+      ) reversed ON reversed.bill_id = paid.bill_id
     `, [billsRes.rows.map((row) => row.id)]);
 
     const paidByBill = new Map<string, Decimal>();
     let totalPaid = new Decimal(0);
     for (const row of paymentsRes.rows) {
-      const amt = new Decimal(row.new_values?.amount || 0);
+      const amt = new Decimal(row.net_paid || 0);
       totalPaid = totalPaid.plus(amt);
-      paidByBill.set(
-        row.bill_id,
-        (paidByBill.get(row.bill_id) || new Decimal(0)).plus(amt)
-      );
+      paidByBill.set(row.bill_id, amt);
     }
 
     const now = Date.now();

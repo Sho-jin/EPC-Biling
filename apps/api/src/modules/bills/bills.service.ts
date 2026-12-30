@@ -613,126 +613,139 @@ export class BillsService {
     return Buffer.from(pdf, 'utf8');
   }
 
-  /**
-   * Lists recorded payments and balance summary for a bill
-   */
-  async getBillPayments(billId: string) {
-    const pool = this.databaseService.getPool();
-    const details = await this.getBillDetails(billId);
-    const netPayable = new Decimal(details.currentRevision?.calculation_snapshot?.netPayableAmount || 0);
-
-    const logsRes = await pool.query(
-      `SELECT id, new_values, user_id, created_at
-       FROM audit_logs
-       WHERE table_name = 'bills' AND record_id = $1 AND action = 'PAYMENT_RECORDED'
-       ORDER BY created_at ASC`,
-      [billId]
-    );
-
-    let totalPaid = new Decimal(0);
-    const payments = logsRes.rows.map((r) => {
-      const amt = new Decimal(r.new_values?.amount || 0);
-      totalPaid = totalPaid.plus(amt);
-      return {
-        id: r.id,
-        amount: amt.toFixed(2),
-        paymentMode: r.new_values?.paymentMode || 'NEFT/RTGS',
-        referenceNo: r.new_values?.referenceNo || '',
-        paymentDate: r.new_values?.paymentDate || r.created_at,
-        remarks: r.new_values?.remarks || '',
-        recordedAt: r.created_at,
-      };
+  private async buildBillPaymentSummary(client: any, billId: string) {
+    const details = await client.query(
+      `SELECT b.id, b.bill_number, b.status, br.calculation_snapshot
+       FROM bills b LEFT JOIN bill_revisions br ON br.id=b.current_revision_id WHERE b.id=$1`, [billId]);
+    if (!details.rows.length) throw new NotFoundException(`Bill with ID ${billId} not found`);
+    const bill = details.rows[0];
+    const payable = new Decimal(bill.calculation_snapshot?.netPayableAmount ?? 0);
+    if (!payable.isFinite() || payable.lt(0)) throw new BadRequestException('Bill has an invalid certified payable amount');
+    const result = await client.query(
+      `SELECT p.id,p.amount,p.payment_mode,p.reference_no,p.payment_date,p.remarks,p.created_at,
+              COALESCE(SUM(r.amount),0)::numeric(18,2) AS reversed_amount
+       FROM payments p LEFT JOIN payment_reversals r ON r.payment_id=p.id
+       WHERE p.bill_id=$1 GROUP BY p.id ORDER BY p.created_at,p.id`, [billId]);
+    let total = new Decimal(0);
+    const payments = result.rows.map((r:any) => {
+      const amount=new Decimal(r.amount), reversed=new Decimal(r.reversed_amount||0), net=amount.minus(reversed);
+      total=total.plus(net);
+      return {id:r.id,amount:amount.toFixed(2),reversedAmount:reversed.toFixed(2),netAmount:net.toFixed(2),
+        paymentMode:r.payment_mode,referenceNo:r.reference_no,paymentDate:r.payment_date,remarks:r.remarks,recordedAt:r.created_at};
     });
-
-    const balanceRemaining = Decimal.max(0, netPayable.minus(totalPaid));
-    return {
-      billId,
-      billNumber: details.bill.bill_number,
-      status: details.bill.status,
-      netPayableAmount: netPayable.toFixed(2),
-      totalPaidAmount: totalPaid.toFixed(2),
-      balanceRemaining: balanceRemaining.toFixed(2),
-      payments,
-    };
+    return {billId,billNumber:bill.bill_number,status:bill.status,netPayableAmount:payable.toFixed(2),
+      totalPaidAmount:total.toFixed(2),balanceRemaining:Decimal.max(0,payable.minus(total)).toFixed(2),payments};
   }
 
-  /**
-   * Records a partial or full payment against an approved bill using Decimal precision
-   */
+  async getBillPayments(billId: string) {
+    return this.buildBillPaymentSummary(this.databaseService.getPool(), billId);
+  }
+
   async recordPayment(
     billId: string,
-    dto: { amount: number | string; paymentMode?: string; referenceNo?: string; paymentDate?: string; remarks?: string },
-    user: { userId: string }
+    dto: { amount:number|string; paymentMode?:string; referenceNo?:string; paymentDate?:string; remarks?:string },
+    user: { userId:string; companyId:string; role:string },
+    idempotencyKey?: string
   ) {
-    const paymentAmount = new Decimal(dto.amount || 0);
-    if (paymentAmount.lte(0)) {
-      throw new BadRequestException('Payment amount must be greater than zero');
-    }
-
-    const allowedStates = [
-      BillStatus.APPROVED,
-      BillStatus.READY_FOR_SUBMISSION,
-      BillStatus.SUBMITTED_TO_DEPARTMENT,
-      BillStatus.PAYMENT_PENDING,
-      BillStatus.PARTIALLY_PAID,
-    ];
-
-    return this.databaseService.withTransaction(async (client) => {
-      const billRes = await client.query(`SELECT * FROM bills WHERE id = $1 FOR UPDATE`, [billId]);
-      if (billRes.rows.length === 0) {
-        throw new NotFoundException(`Bill with ID ${billId} not found`);
+    let amount: Decimal;
+    try { amount=new Decimal(dto.amount as any); } catch { throw new BadRequestException('Payment amount must be a valid number'); }
+    if (!amount.isFinite() || amount.lte(0) || amount.decimalPlaces()>2) throw new BadRequestException('Payment amount must be positive and have at most two decimal places');
+    if (!idempotencyKey?.trim() || idempotencyKey.length>128) throw new BadRequestException('A valid Idempotency-Key header is required');
+    const mode=(dto.paymentMode||'NEFT/RTGS').trim(), reference=(dto.referenceNo||`UTR-${idempotencyKey}`).trim();
+    const date=dto.paymentDate||new Date().toISOString().slice(0,10);
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00.000Z`) : null;
+    const isValidCalendarDate = Boolean(parsedDate && !Number.isNaN(parsedDate.getTime()) && parsedDate.toISOString().slice(0,10) === date);
+    const remarks = (dto.remarks || '').trim();
+    if (!mode || !reference || !isValidCalendarDate) throw new BadRequestException('Payment mode, reference number and valid payment date are required');
+    return this.databaseService.withTransaction(async client => {
+      const b=await client.query(`SELECT b.*,p.company_id FROM bills b JOIN projects p ON p.id=b.project_id WHERE b.id=$1 FOR UPDATE OF b`,[billId]);
+      if (!b.rows.length) throw new NotFoundException(`Bill with ID ${billId} not found`);
+      const bill=b.rows[0];
+      if (user.role!==UserRole.SYSTEM_ADMIN && bill.company_id!==user.companyId) throw new ForbiddenException('Cannot record payment for another company');
+      // Serialize identical keys across different bill-row locks before checking the global unique index.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,[`payment:${idempotencyKey}`]);
+      const prior=await client.query(`SELECT * FROM payments WHERE idempotency_key=$1`,[idempotencyKey]);
+      if (prior.rows.length) {
+        const x=prior.rows[0];
+        if (x.bill_id!==billId || x.recorded_by!==user.userId || !new Decimal(x.amount).equals(amount) || x.payment_mode!==mode || x.reference_no!==reference || String(x.payment_date).slice(0,10)!==date || (x.remarks || '')!==remarks) throw new BadRequestException('Idempotency key was already used for a different payment request');
+        return this.buildBillPaymentSummary(client,billId);
       }
-      const bill = billRes.rows[0];
-      if (!allowedStates.includes(bill.status)) {
-        throw new BadRequestException(`Cannot record payment for bill in status '${bill.status}'`);
-      }
-
-      const revRes = await client.query(`SELECT calculation_snapshot FROM bill_revisions WHERE id = $1`, [
-        bill.current_revision_id,
-      ]);
-      const netPayable = new Decimal(revRes.rows[0]?.calculation_snapshot?.netPayableAmount || 0);
-
-      const priorRes = await client.query(
-        `SELECT new_values FROM audit_logs WHERE table_name = 'bills' AND record_id = $1 AND action = 'PAYMENT_RECORDED'`,
-        [billId]
-      );
-      let priorPaid = new Decimal(0);
-      for (const r of priorRes.rows) {
-        priorPaid = priorPaid.plus(new Decimal(r.new_values?.amount || 0));
-      }
-
-      const newTotalPaid = priorPaid.plus(paymentAmount);
-      if (netPayable.gt(0) && newTotalPaid.gt(netPayable)) {
-        throw new BadRequestException(
-          `Payment exceeds remaining balance (Remaining: ${netPayable.minus(priorPaid).toFixed(2)})`
-        );
-      }
-
-      const nextStatus =
-        netPayable.gt(0) && newTotalPaid.gte(netPayable) ? BillStatus.PAID : BillStatus.PARTIALLY_PAID;
-
-      await client.query(`UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`, [
-        nextStatus,
-        billId,
-      ]);
-
-      const payload = {
-        amount: paymentAmount.toFixed(2),
-        paymentMode: dto.paymentMode || 'NEFT/RTGS',
-        referenceNo: dto.referenceNo || `UTR-${Date.now()}`,
-        paymentDate: dto.paymentDate || new Date().toISOString().slice(0, 10),
-        remarks: dto.remarks || '',
-        cumulativePaid: newTotalPaid.toFixed(2),
-        netPayable: netPayable.toFixed(2),
-      };
-
+      const allowed=[BillStatus.APPROVED,BillStatus.READY_FOR_SUBMISSION,BillStatus.SUBMITTED_TO_DEPARTMENT,BillStatus.PAYMENT_PENDING,BillStatus.PARTIALLY_PAID];
+      if (!allowed.includes(bill.status)) throw new BadRequestException(`Cannot record payment for bill in status '${bill.status}'`);
+      const rev=await client.query(`SELECT calculation_snapshot FROM bill_revisions WHERE id=$1 AND bill_id=$2`,[bill.current_revision_id,billId]);
+      if (!rev.rows.length) throw new BadRequestException('Current bill revision is unavailable');
+      let payable:Decimal; try { payable=new Decimal(rev.rows[0].calculation_snapshot?.netPayableAmount); } catch { throw new BadRequestException('Bill has no valid certified payable amount'); }
+      if (!payable.isFinite() || payable.lte(0)) throw new BadRequestException('Bill must have a positive certified payable amount before recording payment');
+      const totals=await client.query(`SELECT COALESCE(SUM(p.amount),0) paid, COALESCE((SELECT SUM(r.amount) FROM payment_reversals r JOIN payments x ON x.id=r.payment_id WHERE x.bill_id=$1),0) reversed FROM payments p WHERE p.bill_id=$1`,[billId]);
+      const paid=new Decimal(totals.rows[0].paid).minus(totals.rows[0].reversed), remaining=payable.minus(paid);
+      if (amount.gt(remaining)) throw new BadRequestException(`Payment exceeds remaining balance (Remaining: ${Decimal.max(0,remaining).toFixed(2)})`);
+      const ins=await client.query(`INSERT INTO payments (bill_id,company_id,amount,payment_mode,reference_no,payment_date,remarks,recorded_by,idempotency_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,[billId,bill.company_id,amount.toFixed(2),mode,reference,date,remarks,user.userId,idempotencyKey]);
+      const total=paid.plus(amount), status=total.gte(payable)?BillStatus.PAID:BillStatus.PARTIALLY_PAID;
+      // Capture the pre-payment workflow state exactly once, before the first net payment.
+      // Existing legacy ledger balances keep a NULL origin because their prior state is unknowable.
       await client.query(
-        `INSERT INTO audit_logs (table_name, record_id, action, new_values, user_id)
-         VALUES ('bills', $1, 'PAYMENT_RECORDED', $2, $3)`,
-        [billId, JSON.stringify(payload), user.userId]
+        `UPDATE bills SET status=$1,
+             payment_origin_status=CASE
+               WHEN $2::numeric = 0
+                 THEN COALESCE(payment_origin_status, status)
+               ELSE payment_origin_status
+             END,
+             updated_at=NOW()
+         WHERE id=$4`,
+        [status, paid.toFixed(2), totals.rows[0].reversed, billId]
       );
-
-      return this.getBillPayments(billId);
+      await client.query(`INSERT INTO audit_logs(table_name,record_id,action,new_values,user_id) VALUES('payments',$1,'PAYMENT_RECORDED',$2::jsonb,$3)`,[ins.rows[0].id,JSON.stringify({billId,amount:amount.toFixed(2),paymentMode:mode,referenceNo:reference,paymentDate:date,remarks,idempotencyKey}),user.userId]);
+      return this.buildBillPaymentSummary(client,billId);
     });
   }
+
+  async reversePayment(billId:string,paymentId:string,dto:{amount:number|string;reason:string},user:{userId:string;companyId:string;role:string},idempotencyKey?:string) {
+    let amount:Decimal; try { amount=new Decimal(dto.amount as any); } catch { throw new BadRequestException('Reversal amount must be valid'); }
+    const reason=(dto.reason||'').trim();
+    if (!amount.isFinite()||amount.lte(0)||amount.decimalPlaces()>2||!reason) throw new BadRequestException('A positive reversal amount (maximum two decimals) and reason are required');
+    if (!idempotencyKey?.trim()||idempotencyKey.length>128) throw new BadRequestException('A valid Idempotency-Key header is required');
+    return this.databaseService.withTransaction(async client=>{
+      const b=await client.query(`SELECT b.id,p.company_id FROM bills b JOIN projects p ON p.id=b.project_id WHERE b.id=$1 FOR UPDATE OF b`,[billId]);
+      if (!b.rows.length) throw new NotFoundException('Bill not found');
+      if (user.role!==UserRole.SYSTEM_ADMIN&&b.rows[0].company_id!==user.companyId) throw new ForbiddenException('Cannot reverse a payment for another company');
+      // Use a separate namespace from payment creation while serializing retries globally.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,[`reversal:${idempotencyKey}`]);
+      const prior=await client.query(`SELECT * FROM payment_reversals WHERE idempotency_key=$1`,[idempotencyKey]);
+      if (prior.rows.length) {
+        const existing=prior.rows[0];
+        if (existing.payment_id!==paymentId || existing.reversed_by!==user.userId || !new Decimal(existing.amount).equals(amount) || (existing.reason || '')!==reason) throw new BadRequestException('Idempotency key was already used for a different reversal');
+        const paymentBill=await client.query(`SELECT bill_id FROM payments WHERE id=$1`,[paymentId]);
+        if (!paymentBill.rows.length || paymentBill.rows[0].bill_id!==billId) throw new BadRequestException('Idempotency key was already used for a different reversal');
+        return this.buildBillPaymentSummary(client,billId);
+      }
+      const payment=await client.query(`SELECT * FROM payments WHERE id=$1 AND bill_id=$2 FOR UPDATE`,[paymentId,billId]);
+      if(!payment.rows.length) throw new NotFoundException('Payment not found');
+      const sum=await client.query(`SELECT COALESCE(SUM(amount),0) reversed FROM payment_reversals WHERE payment_id=$1`,[paymentId]);
+      const remaining=new Decimal(payment.rows[0].amount).minus(sum.rows[0].reversed);
+      if(amount.gt(remaining)) throw new BadRequestException(`Reversal exceeds unreversed payment amount (${remaining.toFixed(2)} remaining)`);
+      const ins=await client.query(`INSERT INTO payment_reversals(payment_id,amount,reason,reversed_by,idempotency_key) VALUES($1,$2,$3,$4,$5) RETURNING id`,[paymentId,amount.toFixed(2),reason,user.userId,idempotencyKey]);
+      await client.query(`INSERT INTO audit_logs(table_name,record_id,action,new_values,user_id) VALUES('payment_reversals',$1,'PAYMENT_REVERSED',$2::jsonb,$3)`,[ins.rows[0].id,JSON.stringify({billId,paymentId,amount:amount.toFixed(2),reason,idempotencyKey}),user.userId]);
+      const summary=await this.buildBillPaymentSummary(client,billId), payable=new Decimal(summary.netPayableAmount), paid=new Decimal(summary.totalPaidAmount);
+      if (paid.isZero()) {
+        // Restore the original state for new ledger entries. Legacy entries have no reliable
+        // pre-payment state, so PAYMENT_PENDING is the explicit safe fallback.
+        await client.query(
+          `UPDATE bills
+           SET status=COALESCE(payment_origin_status, $1),
+               payment_origin_status=NULL,
+               updated_at=NOW()
+           WHERE id=$2`,
+          [BillStatus.PAYMENT_PENDING, billId]
+        );
+      } else {
+        const status=paid.gte(payable)?BillStatus.PAID:BillStatus.PARTIALLY_PAID;
+        await client.query(
+          `UPDATE bills SET status=$1,updated_at=NOW() WHERE id=$2`,
+          [status,billId]
+        );
+      }
+      return this.buildBillPaymentSummary(client,billId);
+    });
+  }
+
 }

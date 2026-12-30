@@ -15,6 +15,20 @@
       "when": 1798500000000,
       "tag": "0001_auth_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798588800000,
+      "tag": "0002_payment_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798675200000,
+      "tag": "0003_payment_origin_status",
+      "breakpoints": true
     }
   ]
 }
