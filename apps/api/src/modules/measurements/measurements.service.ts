@@ -2,6 +2,8 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  ForbiddenException,
+  BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
@@ -24,6 +26,11 @@ export interface UpdateMeasurementDto extends Partial<CreateMeasurementDto> {
   rowVersion: number;
 }
 
+interface MeasurementUser {
+  userId: string;
+  companyId: string;
+}
+
 @Injectable()
 export class MeasurementsService {
   private readonly logger = new Logger(MeasurementsService.name);
@@ -33,29 +40,18 @@ export class MeasurementsService {
     private readonly calculationsService: CalculationsService
   ) {}
 
-  /**
-   * Creates a new row-level measurement book entry and updates the parent bill_item's totals.
-   */
-  async createMeasurement(billItemId: string, dto: CreateMeasurementDto, user: { userId: string }) {
-    const calcQty = this.calculationsService.calculateMeasurementQuantity({
-      sign: dto.sign ?? 1,
-      numberUnits: dto.numberUnits ?? 1,
-      length: dto.length,
-      width: dto.width,
-      heightOrDepth: dto.heightOrDepth,
-    });
-
+  /** Creates a measurement only on the user's assigned project's current editable revision. */
+  async createMeasurement(billItemId: string, dto: CreateMeasurementDto, user: MeasurementUser) {
     return this.databaseService.withTransaction(async (client) => {
-      // 1. Verify bill_item exists
-      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1 FOR UPDATE`, [
-        billItemId,
-      ]);
-      if (itemRes.rows.length === 0) {
-        throw new NotFoundException(`Bill item ${billItemId} not found`);
-      }
-      const item = itemRes.rows[0];
+      const item = await this.lockAndAuthorizeBillItem(client, billItemId, user);
+      const calcQty = this.calculationsService.calculateMeasurementQuantity({
+        sign: dto.sign ?? 1,
+        numberUnits: dto.numberUnits ?? 1,
+        length: dto.length,
+        width: dto.width,
+        heightOrDepth: dto.heightOrDepth,
+      });
 
-      // 2. Insert measurement row with row_version = 1
       const measRes = await client.query(
         `INSERT INTO measurements (
           bill_item_id, sign, description, chainage_or_location,
@@ -69,44 +65,45 @@ export class MeasurementsService {
           dto.description || null,
           dto.chainageOrLocation || null,
           dto.numberUnits ?? 1,
-          dto.length || null,
-          dto.width || null,
-          dto.heightOrDepth || null,
+          dto.length ?? null,
+          dto.width ?? null,
+          dto.heightOrDepth ?? null,
           calcQty.toFixed(4),
           dto.formulaTemplate || null,
           user.userId,
         ]
       );
-      const measurement = measRes.rows[0];
 
-      // 3. Re-aggregate parent bill item
       await this.recalculateBillItemTotals(client, billItemId, item.certified_rate, item.previous_qty);
-
-      return measurement;
+      return measRes.rows[0];
     });
   }
 
-  /**
-   * Updates measurement with optimistic concurrency lock check (row_version)
-   */
-  async updateMeasurement(
-    measId: string,
-    dto: UpdateMeasurementDto,
-    user: { userId: string }
-  ) {
+  /** Updates a measurement with parent-first locking and optimistic concurrency. */
+  async updateMeasurement(measId: string, dto: UpdateMeasurementDto, user: MeasurementUser) {
+    this.assertValidRowVersion(dto.rowVersion);
+
     return this.databaseService.withTransaction(async (client) => {
-      // 1. Check existing measurement and optimistic version
-      const existingRes = await client.query(
-        `SELECT * FROM measurements WHERE id = $1 FOR UPDATE`,
+      const locator = await client.query(
+        `SELECT bill_item_id FROM measurements WHERE id = $1`,
         [measId]
+      );
+      if (locator.rows.length === 0) {
+        throw new NotFoundException(`Measurement with ID ${measId} not found`);
+      }
+
+      // Always acquire locks in the same order: bill -> revision -> bill item -> measurement.
+      const item = await this.lockAndAuthorizeBillItem(client, locator.rows[0].bill_item_id, user);
+      const existingRes = await client.query(
+        `SELECT * FROM measurements WHERE id = $1 AND bill_item_id = $2 FOR UPDATE`,
+        [measId, item.id]
       );
       if (existingRes.rows.length === 0) {
         throw new NotFoundException(`Measurement with ID ${measId} not found`);
       }
       const existing = existingRes.rows[0];
 
-      // Optimistic locking check per SRS Section 9.2
-      if (Number(existing.row_version) !== Number(dto.rowVersion)) {
+      if (Number(existing.row_version) !== dto.rowVersion) {
         throw new ConflictException(
           `Concurrent update conflict on measurement ${measId}: Database version is ${existing.row_version}, your version is ${dto.rowVersion}. Please refresh.`
         );
@@ -117,7 +114,6 @@ export class MeasurementsService {
       const length = dto.length !== undefined ? dto.length : existing.length;
       const width = dto.width !== undefined ? dto.width : existing.width;
       const height = dto.heightOrDepth !== undefined ? dto.heightOrDepth : existing.height_or_depth;
-
       const calcQty = this.calculationsService.calculateMeasurementQuantity({
         sign,
         numberUnits: numUnits,
@@ -126,9 +122,6 @@ export class MeasurementsService {
         heightOrDepth: height,
       });
 
-      const nextVersion = existing.row_version + 1;
-
-      // 2. Update measurement
       const updateRes = await client.query(
         `UPDATE measurements
          SET sign = $1, description = $2, chainage_or_location = $3,
@@ -146,53 +139,100 @@ export class MeasurementsService {
           height,
           calcQty.toFixed(4),
           dto.formulaTemplate !== undefined ? dto.formulaTemplate : existing.formula_template,
-          nextVersion,
+          Number(existing.row_version) + 1,
           measId,
         ]
       );
-      const updatedMeasurement = updateRes.rows[0];
 
-      // 3. Re-aggregate parent bill item
-      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1`, [
-        existing.bill_item_id,
-      ]);
-      const item = itemRes.rows[0];
       await this.recalculateBillItemTotals(client, item.id, item.certified_rate, item.previous_qty);
-
-      return updatedMeasurement;
+      return updateRes.rows[0];
     });
   }
 
-  /**
-   * Deletes a measurement and re-aggregates the parent item's totals
-   */
-  async deleteMeasurement(measId: string, rowVersion: number) {
+  /** Deletes a measurement only after validating the caller and current editable revision. */
+  async deleteMeasurement(measId: string, rowVersion: number, user: MeasurementUser) {
+    this.assertValidRowVersion(rowVersion);
+
     return this.databaseService.withTransaction(async (client) => {
-      const existingRes = await client.query(
-        `SELECT * FROM measurements WHERE id = $1 FOR UPDATE`,
+      const locator = await client.query(
+        `SELECT bill_item_id FROM measurements WHERE id = $1`,
         [measId]
+      );
+      if (locator.rows.length === 0) {
+        throw new NotFoundException(`Measurement with ID ${measId} not found`);
+      }
+
+      const item = await this.lockAndAuthorizeBillItem(client, locator.rows[0].bill_item_id, user);
+      const existingRes = await client.query(
+        `SELECT * FROM measurements WHERE id = $1 AND bill_item_id = $2 FOR UPDATE`,
+        [measId, item.id]
       );
       if (existingRes.rows.length === 0) {
         throw new NotFoundException(`Measurement with ID ${measId} not found`);
       }
       const existing = existingRes.rows[0];
 
-      if (Number(existing.row_version) !== Number(rowVersion)) {
+      if (Number(existing.row_version) !== rowVersion) {
         throw new ConflictException(
           `Concurrent update conflict on measurement ${measId}: Database version is ${existing.row_version}, your version is ${rowVersion}.`
         );
       }
 
       await client.query(`DELETE FROM measurements WHERE id = $1`, [measId]);
-
-      const itemRes = await client.query(`SELECT * FROM bill_items WHERE id = $1`, [
-        existing.bill_item_id,
-      ]);
-      const item = itemRes.rows[0];
       await this.recalculateBillItemTotals(client, item.id, item.certified_rate, item.previous_qty);
-
       return { success: true, deletedId: measId };
     });
+  }
+
+  /** Locks and authorizes the complete parent chain before any measurement mutation. */
+  private async lockAndAuthorizeBillItem(client: any, billItemId: string, user: MeasurementUser) {
+    const result = await client.query(
+      `SELECT bi.*, br.id AS revision_id, br.status AS revision_status,
+              b.id AS bill_id, b.status AS bill_status, b.current_revision_id,
+              p.company_id,
+              EXISTS (
+                SELECT 1 FROM project_users pu
+                WHERE pu.project_id = p.id AND pu.user_id = $2
+              ) AS is_assigned
+       FROM bill_items bi
+       JOIN bill_revisions br ON br.id = bi.bill_revision_id
+       JOIN bills b ON b.id = br.bill_id
+       JOIN projects p ON p.id = b.project_id
+       WHERE bi.id = $1
+       FOR UPDATE OF b, br, bi`,
+      [billItemId, user.userId]
+    );
+
+    if (result.rows.length === 0) {
+      throw new NotFoundException(`Bill item ${billItemId} not found`);
+    }
+    const item = result.rows[0];
+
+    if (item.company_id !== user.companyId) {
+      throw new ForbiddenException('Access denied: bill belongs to another company');
+    }
+    if (!item.is_assigned) {
+      throw new ForbiddenException('Access denied: you are not assigned to this project');
+    }
+    if (item.current_revision_id !== item.revision_id) {
+      throw new BadRequestException('Measurements can only be changed on the current bill revision.');
+    }
+    if (item.bill_status !== 'DRAFT' && item.bill_status !== 'RETURNED') {
+      throw new BadRequestException(`Cannot edit measurements while bill is ${item.bill_status}.`);
+    }
+    if (item.revision_status !== 'DRAFT') {
+      throw new BadRequestException(
+        `Cannot edit measurements while current revision is ${item.revision_status}.`
+      );
+    }
+
+    return item;
+  }
+
+  private assertValidRowVersion(rowVersion: number) {
+    if (!Number.isSafeInteger(rowVersion) || rowVersion < 1) {
+      throw new BadRequestException('rowVersion must be a positive integer.');
+    }
   }
 
   private async recalculateBillItemTotals(

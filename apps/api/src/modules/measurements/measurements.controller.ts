@@ -49,8 +49,9 @@ export class MeasurementsController {
   @Roles(UserRole.SITE_SUPERVISOR, UserRole.SITE_ENGINEER, UserRole.PROJECT_MANAGER)
   async deleteMeasurement(
     @Param('id') id: string,
-    @Query('rowVersion') rowVersion: string
+    @Query('rowVersion') rowVersion: string,
+    @CurrentUser() user: TokenPayload
   ) {
-    return this.measurementsService.deleteMeasurement(id, Number(rowVersion));
+    return this.measurementsService.deleteMeasurement(id, Number(rowVersion), user);
   }
 }

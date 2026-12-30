@@ -1,171 +1,149 @@
 import { MeasurementsService } from './measurements.service';
 import { CalculationsService } from '../calculations/calculations.service';
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { MeasurementSign } from '@epc-billflow/shared';
 
-describe('MeasurementsService — Optimistic Concurrency & Add/Deduct Signs', () => {
+describe('MeasurementsService — authorization, revision integrity and concurrency', () => {
   let service: MeasurementsService;
-  let calculationsService: CalculationsService;
   let mockDatabaseService: any;
   let mockClient: any;
+  const user = { userId: 'site-user-1', companyId: 'company-1' };
+
+  const editableItem = (overrides: Record<string, unknown> = {}) => ({
+    id: 'item-1',
+    certified_rate: '2000.0000',
+    previous_qty: '0.0000',
+    revision_id: 'rev-current',
+    revision_status: 'DRAFT',
+    bill_id: 'bill-1',
+    bill_status: 'DRAFT',
+    current_revision_id: 'rev-current',
+    company_id: 'company-1',
+    is_assigned: true,
+    ...overrides,
+  });
 
   beforeEach(() => {
-    mockClient = {
-      query: jest.fn(),
-    };
-
+    mockClient = { query: jest.fn() };
     mockDatabaseService = {
-      getPool: jest.fn().mockReturnValue(mockClient),
       withTransaction: jest.fn(async (callback) => callback(mockClient)),
     };
-
-    calculationsService = new CalculationsService();
-    service = new MeasurementsService(mockDatabaseService, calculationsService);
+    service = new MeasurementsService(mockDatabaseService, new CalculationsService());
   });
 
-  describe('Optimistic Concurrency Locking (row_version)', () => {
-    it('should reject update with ConflictException when database row_version != client rowVersion', async () => {
-      const measId = 'meas-123';
+  it('rejects a cross-company measurement mutation', async () => {
+    mockClient.query.mockResolvedValueOnce({ rows: [editableItem({ company_id: 'company-2' })] });
+    await expect(
+      service.createMeasurement('item-1', { sign: MeasurementSign.ADD }, user)
+    ).rejects.toThrow(ForbiddenException);
+    expect(mockClient.query).toHaveBeenCalledTimes(1);
+  });
 
-      // Mock database returning current row_version = 2
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: measId,
-            bill_item_id: 'item-1',
-            sign: 1,
-            row_version: 2, // Database has version 2
-            number_units: 1,
-            length: 10,
-            width: 2,
-            height_or_depth: 1,
-          },
-        ],
-      });
+  it('rejects a user who is not assigned to the project', async () => {
+    mockClient.query.mockResolvedValueOnce({ rows: [editableItem({ is_assigned: false })] });
+    await expect(
+      service.createMeasurement('item-1', { sign: MeasurementSign.ADD }, user)
+    ).rejects.toThrow(ForbiddenException);
+  });
 
-      // Client submits stale version 1
-      await expect(
-        service.updateMeasurement(
-          measId,
-          {
-            rowVersion: 1, // Stale version!
-            length: 12,
-          },
-          { userId: 'site-user-1' }
-        )
-      ).rejects.toThrow(ConflictException);
+  it('rejects edits to a historical revision', async () => {
+    mockClient.query.mockResolvedValueOnce({
+      rows: [editableItem({ current_revision_id: 'rev-new' })],
     });
+    await expect(
+      service.createMeasurement('item-1', { sign: MeasurementSign.ADD }, user)
+    ).rejects.toThrow(BadRequestException);
+  });
 
-    it('should allow update and increment row_version when client rowVersion matches database', async () => {
-      const measId = 'meas-123';
-      const billItemId = 'item-1';
+  it('rejects edits when the bill is submitted', async () => {
+    mockClient.query.mockResolvedValueOnce({
+      rows: [editableItem({ bill_status: 'SUBMITTED', revision_status: 'SUBMITTED' })],
+    });
+    await expect(
+      service.createMeasurement('item-1', { sign: MeasurementSign.ADD }, user)
+    ).rejects.toThrow(BadRequestException);
+  });
 
-      // 1. SELECT measurement with row_version = 1
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: measId,
-            bill_item_id: billItemId,
-            sign: 1,
-            row_version: 1,
-            number_units: 1,
-            length: 10,
-            width: 2,
-            height_or_depth: 1,
-          },
-        ],
+  it('allows an assigned user to add a measurement and preserves zero dimensions', async () => {
+    mockClient.query
+      .mockResolvedValueOnce({ rows: [editableItem()] })
+      .mockResolvedValueOnce({ rows: [{ id: 'meas-1', calculated_qty: '0.0000' }] })
+      .mockResolvedValueOnce({ rows: [{ current_qty: '0.0000' }] })
+      .mockResolvedValueOnce({ rows: [] });
+
+    const result = await service.createMeasurement(
+      'item-1',
+      { sign: MeasurementSign.ADD, length: 0 },
+      user
+    );
+
+    expect(result.id).toBe('meas-1');
+    expect(mockClient.query.mock.calls[1][1][5]).toBe(0);
+  });
+
+  it('rejects a stale row version after locking and authorizing the parent item', async () => {
+    mockClient.query
+      .mockResolvedValueOnce({ rows: [{ bill_item_id: 'item-1' }] })
+      .mockResolvedValueOnce({ rows: [editableItem()] })
+      .mockResolvedValueOnce({
+        rows: [{ id: 'meas-1', bill_item_id: 'item-1', row_version: 2 }],
       });
 
-      // 2. UPDATE measurement to row_version = 2
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: measId,
-            row_version: 2,
-            calculated_qty: '24.0000',
-          },
-        ],
-      });
+    await expect(
+      service.updateMeasurement('meas-1', { rowVersion: 1, length: 12 }, user)
+    ).rejects.toThrow(ConflictException);
+    expect(mockClient.query).toHaveBeenCalledTimes(3);
+  });
 
-      // 3. SELECT parent bill item
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: billItemId,
-            certified_rate: '1000.0000',
-            previous_qty: '0.0000',
-          },
-        ],
-      });
+  it('updates a measurement and recalculates totals', async () => {
+    mockClient.query
+      .mockResolvedValueOnce({ rows: [{ bill_item_id: 'item-1' }] })
+      .mockResolvedValueOnce({ rows: [editableItem()] })
+      .mockResolvedValueOnce({
+        rows: [{
+          id: 'meas-1', bill_item_id: 'item-1', sign: 1, row_version: 1,
+          number_units: 1, length: 10, width: 2, height_or_depth: 1,
+        }],
+      })
+      .mockResolvedValueOnce({ rows: [{ id: 'meas-1', row_version: 2 }] })
+      .mockResolvedValueOnce({ rows: [{ current_qty: '24.0000' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
-      // 4. SELECT SUM(calculated_qty)
-      mockClient.query.mockResolvedValueOnce({
-        rows: [{ current_qty: '24.0000' }],
-      });
+    const updated = await service.updateMeasurement('meas-1', { rowVersion: 1, length: 12 }, user);
+    expect(updated.row_version).toBe(2);
+    expect(mockClient.query).toHaveBeenCalledTimes(6);
+  });
 
-      // 5. UPDATE bill_items totals
-      mockClient.query.mockResolvedValueOnce({ rows: [] });
+  it('requires delete authorization and deletes an assigned measurement', async () => {
+    mockClient.query
+      .mockResolvedValueOnce({ rows: [{ bill_item_id: 'item-1' }] })
+      .mockResolvedValueOnce({ rows: [editableItem()] })
+      .mockResolvedValueOnce({ rows: [{ id: 'meas-1', bill_item_id: 'item-1', row_version: 1 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ current_qty: '0.0000' }] })
+      .mockResolvedValueOnce({ rows: [] });
 
-      const updated = await service.updateMeasurement(
-        measId,
-        {
-          rowVersion: 1, // Matches DB version
-          length: 12,
-        },
-        { userId: 'site-user-1' }
-      );
-
-      expect(updated.row_version).toBe(2);
-      expect(mockClient.query).toHaveBeenCalledTimes(5);
+    await expect(service.deleteMeasurement('meas-1', 1, user)).resolves.toEqual({
+      success: true,
+      deletedId: 'meas-1',
     });
   });
 
-  describe('Add (+1) and Deduct (-1) Sign Calculations', () => {
-    it('should compute negative calculated_qty for deduction void rows with sign = -1', async () => {
-      const billItemId = 'item-1';
+  it('rejects invalid row versions', async () => {
+    await expect(service.deleteMeasurement('meas-1', 0, user)).rejects.toThrow(BadRequestException);
+    await expect(service.updateMeasurement('meas-1', { rowVersion: 1.5 }, user)).rejects.toThrow(
+      BadRequestException
+    );
+    expect(mockClient.query).not.toHaveBeenCalled();
+  });
 
-      // Mock item lookup
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: billItemId,
-            certified_rate: '2000.0000',
-            previous_qty: '0.0000',
-          },
-        ],
-      });
-
-      // Mock insert measurement
-      mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'meas-void',
-            sign: -1,
-            calculated_qty: '-2.0000',
-            row_version: 1,
-          },
-        ],
-      });
-
-      // Mock sum and update
-      mockClient.query.mockResolvedValueOnce({ rows: [{ current_qty: '8.0000' }] });
-      mockClient.query.mockResolvedValueOnce({ rows: [] });
-
-      const meas = await service.createMeasurement(
-        billItemId,
-        {
-          sign: MeasurementSign.DEDUCT, // -1
-          numberUnits: 1,
-          length: 2,
-          width: 1,
-          heightOrDepth: 1,
-          description: 'Door window void',
-        },
-        { userId: 'site-user-1' }
-      );
-
-      expect(meas.sign).toBe(-1);
-      expect(meas.calculated_qty).toBe('-2.0000');
-    });
+  it('returns not found when the measurement does not exist', async () => {
+    mockClient.query.mockResolvedValueOnce({ rows: [] });
+    await expect(service.deleteMeasurement('missing', 1, user)).rejects.toThrow(NotFoundException);
   });
 });
