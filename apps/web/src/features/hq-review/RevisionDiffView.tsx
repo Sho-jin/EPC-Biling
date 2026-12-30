@@ -3,7 +3,7 @@ import { api, isUuid } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
-import { RefreshCw, Layers, GitBranch } from 'lucide-react';
+import { RefreshCw, Layers } from 'lucide-react';
 
 export const RevisionDiffView: React.FC = () => {
   const { isAuthenticated } = useAuth();
@@ -14,7 +14,6 @@ export const RevisionDiffView: React.FC = () => {
   const [diffRows, setDiffRows] = useState<any[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -59,7 +58,6 @@ export const RevisionDiffView: React.FC = () => {
     }
     setLoading(true);
     setError(null);
-    setStatusMessage(null);
     try {
       const data = await api.getBillRevisions(id);
       setRevisions(data);
@@ -81,32 +79,17 @@ export const RevisionDiffView: React.FC = () => {
     }
   };
 
-  const handleClone = async () => {
-    if (!billId) return;
-    if (!isAuthenticated || !isUuid(billId)) {
-      setError('A valid authenticated server bill is required to clone a revision.');
-      return;
-    }
-    setError(null);
-    setStatusMessage(null);
-    try {
-      const res = await api.cloneBillRevision(billId, 'Cloned from Revision Diff view');
-      setStatusMessage(`Cloned into editable Revision ${res.newRevision?.revision_number ?? 'N+1'}.`);
-      await loadRevisions(billId);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to clone bill revision.');
-    }
-  };
+
 
   return (
     <div className="max-w-6xl mx-auto p-4 md:p-6 space-y-5">
       <div>
         <h2 className="text-lg font-bold text-slate-900 flex items-center space-x-2">
           <Layers className="h-5 w-5 text-blue-600" />
-          <span>Bill Revision Diff &amp; Cloning (Rev N → N+1)</span>
+          <span>Bill Revision Comparison</span>
         </h2>
         <p className="text-xs text-slate-500">
-          Compare immutable revision snapshots item-by-item and clone editable Revision N+1 drafts.
+          Compare immutable revision snapshots item-by-item. New correction drafts are created automatically when an authorized approver returns a submitted bill.
         </p>
       </div>
 
@@ -141,12 +124,6 @@ export const RevisionDiffView: React.FC = () => {
           {error}
         </div>
       )}
-      {statusMessage && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 px-3 py-2 rounded-lg text-xs">
-          {statusMessage}
-        </div>
-      )}
-
       {revisions.length > 0 && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -176,16 +153,11 @@ export const RevisionDiffView: React.FC = () => {
               </select>
             </div>
 
-            <Button size="sm" variant="secondary" onClick={handleClone}>
-              <GitBranch className="h-3.5 w-3.5 mr-1.5" />
-              Clone Latest as Rev N+1
-            </Button>
           </div>
 
           {!diffRows ? (
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 text-xs text-slate-600">
-              Only 1 revision (Rev 0) exists for this bill. Click{' '}
-              <strong>Clone Latest as Rev N+1</strong> to create a subsequent revision.
+              Only one revision exists for this bill. A new correction revision is created automatically when an authorized approver returns a submitted bill.
             </div>
           ) : (
             <div className="overflow-x-auto border border-slate-200 rounded-lg">

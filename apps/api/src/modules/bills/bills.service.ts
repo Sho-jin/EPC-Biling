@@ -14,6 +14,7 @@ import { BillStatus, BillType, DeductionRuleInput, UserRole } from '@epc-billflo
 import Decimal from 'decimal.js';
 import * as ExcelJS from 'exceljs';
 
+
 export interface CreateBillDto {
   projectId: string;
   contractId: string;
@@ -240,7 +241,7 @@ export class BillsService {
     const currentRevision = revRes.rows[0];
 
     const itemsRes = await client.query(
-      `SELECT bi.*, 
+      `SELECT bi.*,
         COALESCE(
           json_agg(m.*) FILTER (WHERE m.id IS NOT NULL), '[]'
         ) as measurements
@@ -328,8 +329,8 @@ export class BillsService {
 
       // 4. Load contract deduction rules
       const rulesRes = await client.query(
-        `SELECT * FROM deduction_rules 
-         WHERE contract_id = $1 AND is_active = TRUE 
+        `SELECT * FROM deduction_rules
+         WHERE contract_id = $1 AND is_active = TRUE
          ORDER BY execution_order ASC`,
         [bill.contract_id]
       );
@@ -479,24 +480,7 @@ export class BillsService {
     return res.rows;
   }
 
-  /**
-   * Clones the current revision of a bill into editable Revision N+1
-   */
-  async cloneLatestRevision(billId: string, correctionNote: string, user: { userId: string }) {
-    if (!this.revisionsService) {
-      throw new BadRequestException('RevisionsService unavailable');
-    }
-    const pool = this.databaseService.getPool();
-    const billRes = await pool.query(`SELECT current_revision_id FROM bills WHERE id = $1`, [billId]);
-    if (billRes.rows.length === 0 || !billRes.rows[0].current_revision_id) {
-      throw new NotFoundException(`Bill ${billId} or active revision not found`);
-    }
-    return this.revisionsService.cloneToNextRevision(
-      billRes.rows[0].current_revision_id,
-      correctionNote || 'Cloned revision for edits',
-      user
-    );
-  }
+
 
   /**
    * Exports bill abstract & itemized measurement book as an Excel (.xlsx) workbook

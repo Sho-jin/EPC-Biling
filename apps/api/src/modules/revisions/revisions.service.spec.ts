@@ -1,4 +1,5 @@
 import { RevisionsService } from './revisions.service';
+import { ConflictException } from '@nestjs/common';
 import { BillStatus } from '@epc-billflow/shared';
 
 describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
@@ -25,19 +26,25 @@ describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
       const billId = 'bill-123';
       const userId = 'user-site-1';
 
-      // 1. SELECT bill_revisions
+      // 1. Resolve source revision's parent bill.
+      mockClient.query.mockResolvedValueOnce({ rows: [{ bill_id: billId }] });
+
+      // 2. Lock parent bill first.
       mockClient.query.mockResolvedValueOnce({
-        rows: [
-          {
-            id: currentRevId,
-            bill_id: billId,
-            revision_number: 0,
-            status: BillStatus.SUBMITTED,
-          },
-        ],
+        rows: [{ id: billId, current_revision_id: currentRevId, status: BillStatus.RETURNED }],
       });
 
-      // 2. INSERT new bill_revisions (Revision 1)
+      // 3. Lock and load the returned source revision.
+      mockClient.query.mockResolvedValueOnce({
+        rows: [{
+          id: currentRevId,
+          bill_id: billId,
+          revision_number: 0,
+          status: BillStatus.RETURNED,
+        }],
+      });
+
+      // 4. INSERT new bill_revisions (Revision 1)
       mockClient.query.mockResolvedValueOnce({
         rows: [
           {
@@ -49,10 +56,10 @@ describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
         ],
       });
 
-      // 3. UPDATE bills current_revision_id
+      // 5. UPDATE bills current_revision_id
       mockClient.query.mockResolvedValueOnce({ rows: [] });
 
-      // 4. SELECT bill_items for Revision 0
+      // 6. SELECT bill_items for Revision 0
       mockClient.query.mockResolvedValueOnce({
         rows: [
           {
@@ -72,12 +79,12 @@ describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
         ],
       });
 
-      // 5. INSERT new bill_items for Revision 1
+      // 7. INSERT new bill_items for Revision 1
       mockClient.query.mockResolvedValueOnce({
         rows: [{ id: 'new-item-1' }],
       });
 
-      // 6. SELECT measurements for old-item-1
+      // 8. SELECT measurements for old-item-1
       mockClient.query.mockResolvedValueOnce({
         rows: [
           {
@@ -95,7 +102,7 @@ describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
         ],
       });
 
-      // 7. INSERT cloned measurement for new-item-1
+      // 9. INSERT cloned measurement for new-item-1
       mockClient.query.mockResolvedValueOnce({ rows: [{ id: 'new-meas-1' }] });
 
       const result = await service.cloneToNextRevision(currentRevId, 'Correction notes', { userId });
@@ -103,6 +110,54 @@ describe('RevisionsService — Revision Cloning & Field-Level Diffing', () => {
       expect(result.newRevision.revision_number).toBe(1);
       expect(result.clonedItemsCount).toBe(1);
       expect(result.clonedMeasurementsCount).toBe(1);
+    });
+
+    it('rejects cloning when the source revision is already a draft', async () => {
+      mockClient.query
+        .mockResolvedValueOnce({ rows: [{ bill_id: 'bill-123' }] })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'bill-123', current_revision_id: 'rev-draft', status: BillStatus.RETURNED }],
+        })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'rev-draft', bill_id: 'bill-123', revision_number: 1, status: BillStatus.DRAFT }],
+        });
+
+      await expect(
+        service.cloneToNextRevision('rev-draft', 'Correction notes', { userId: 'user-1' })
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(mockClient.query).toHaveBeenCalledTimes(3);
+    });
+
+    it('rejects cloning when the parent bill is not returned', async () => {
+      mockClient.query
+        .mockResolvedValueOnce({ rows: [{ bill_id: 'bill-123' }] })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'bill-123', current_revision_id: 'rev-1', status: BillStatus.APPROVED }],
+        })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'rev-1', bill_id: 'bill-123', revision_number: 1, status: BillStatus.RETURNED }],
+        });
+
+      await expect(
+        service.cloneToNextRevision('rev-1', 'Correction notes', { userId: 'user-1' })
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(mockClient.query).toHaveBeenCalledTimes(3);
+    });
+
+    it('rejects cloning a revision that is no longer current', async () => {
+      mockClient.query
+        .mockResolvedValueOnce({ rows: [{ bill_id: 'bill-123' }] })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'bill-123', current_revision_id: 'rev-2', status: BillStatus.RETURNED }],
+        })
+        .mockResolvedValueOnce({
+          rows: [{ id: 'rev-1', bill_id: 'bill-123', revision_number: 1, status: BillStatus.RETURNED }],
+        });
+
+      await expect(
+        service.cloneToNextRevision('rev-1', 'Correction notes', { userId: 'user-1' })
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(mockClient.query).toHaveBeenCalledTimes(3);
     });
   });
 

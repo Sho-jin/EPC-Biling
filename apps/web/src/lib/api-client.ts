@@ -199,7 +199,6 @@ export const api = {
   getBills: (status?: string) => ApiClient.get<any[]>(status ? `/bills?status=${encodeURIComponent(status)}` : '/bills'),
   getBillDetails: (billId: string) => ApiClient.get<any>(`/bills/${billId}`),
   getBillRevisions: (billId: string) => ApiClient.get<any[]>(`/bills/${billId}/revisions`),
-  cloneBillRevision: (billId: string, correctionNote?: string) => ApiClient.post<any>(`/bills/${billId}/clone`, { correctionNote }),
   submitBill: (billId: string, payload: any, idempotencyKey: string) => ApiClient.post<BillSubmitResponse>(`/bills/${billId}/submit`, payload, { 'Idempotency-Key': idempotencyKey }),
   exportBillExcel: (billId: string, fallbackName = 'bill-abstract.xlsx') => ApiClient.downloadBlob(`/bills/${billId}/export/excel`, fallbackName),
   exportBillPdf: (billId: string, fallbackName = 'bill-abstract.pdf') => ApiClient.downloadBlob(`/bills/${billId}/export/pdf`, fallbackName),

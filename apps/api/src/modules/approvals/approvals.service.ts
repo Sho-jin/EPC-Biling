@@ -3,9 +3,11 @@ import {
   NotFoundException,
   ForbiddenException,
   BadRequestException,
+  ConflictException,
   Logger,
 } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
+import { PoolClient } from 'pg';
 import { UserRole } from '@epc-billflow/shared';
 import { RevisionsService } from '../revisions/revisions.service';
 import {
@@ -151,116 +153,111 @@ export class ApprovalsService {
     return res.rows;
   }
 
-  /**
-   * Internal HQ Approval
-   * Enforces creator != approver separation of duties per Blueprint Section 1.4 & 4.3
-   */
-  async approveBill(revisionId: string, user: { userId: string; companyId: string; role: string }) {
-    await this.assertRevisionAccess(revisionId, user);
-    return this.databaseService.withTransaction(async (client) => {
-      // 1. Fetch revision & parent bill
-      const revRes = await client.query(
-        `SELECT br.*, b.created_by, b.id as parent_bill_id, b.bill_number, b.status as bill_status
-         FROM bill_revisions br
-         JOIN bills b ON br.bill_id = b.id
-         WHERE br.id = $1 FOR UPDATE`,
-        [revisionId]
-      );
-      if (revRes.rows.length === 0) {
-        throw new NotFoundException(`Revision ${revisionId} not found`);
-      }
-      const data = revRes.rows[0];
+  private async lockAndAuthorizeActionableRevision(
+    client: PoolClient,
+    revisionId: string,
+    user: { userId: string; companyId: string; role: string }
+  ) {
+    // Lock order is always parent bill first, then revision.
+    const locator = await client.query(
+      `SELECT bill_id FROM bill_revisions WHERE id = $1`,
+      [revisionId]
+    );
+    if (locator.rows.length === 0) throw new NotFoundException(`Revision ${revisionId} not found`);
 
-      // 2. Enforce Creator != Approver separation of duties
-      if (data.created_by === user.userId) {
+    const billRes = await client.query(
+      `SELECT b.*, p.company_id
+       FROM bills b JOIN projects p ON p.id = b.project_id
+       WHERE b.id = $1 FOR UPDATE OF b`,
+      [locator.rows[0].bill_id]
+    );
+    if (billRes.rows.length === 0) throw new NotFoundException(`Bill for revision ${revisionId} not found`);
+    const bill = billRes.rows[0];
+
+    const revisionRes = await client.query(
+      `SELECT * FROM bill_revisions WHERE id = $1 AND bill_id = $2 FOR UPDATE`,
+      [revisionId, bill.id]
+    );
+    if (revisionRes.rows.length === 0) throw new NotFoundException(`Revision ${revisionId} not found`);
+    const revision = revisionRes.rows[0];
+
+    if (user.role !== UserRole.SYSTEM_ADMIN) {
+      if (bill.company_id !== user.companyId) {
+        throw new ForbiddenException('Access denied: revision belongs to another company');
+      }
+      if (user.role !== UserRole.COMPANY_ADMIN && user.role !== UserRole.HQ_APPROVER) {
+        const assignment = await client.query(
+          `SELECT 1 FROM project_users WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
+          [bill.project_id, user.userId]
+        );
+        if (assignment.rows.length === 0) {
+          throw new ForbiddenException('Access denied: you are not assigned to this project');
+        }
+      }
+    }
+
+    if (bill.current_revision_id !== revision.id) {
+      throw new ConflictException('This revision is no longer the current bill revision');
+    }
+    const actionable = [BillStatus.SUBMITTED, BillStatus.UNDER_REVIEW];
+    if (!actionable.includes(bill.status) || !actionable.includes(revision.status)) {
+      throw new ConflictException(
+        `Bill cannot be processed from bill status ${bill.status} and revision status ${revision.status}`
+      );
+    }
+    return { bill, revision };
+  }
+
+  async approveBill(revisionId: string, user: { userId: string; companyId: string; role: string }) {
+    return this.databaseService.withTransaction(async (client) => {
+      const { bill, revision } = await this.lockAndAuthorizeActionableRevision(client, revisionId, user);
+      if (bill.created_by === user.userId) {
         throw new ForbiddenException(
-          `EPC BillFlow Separation of Duties Violation: Bill creator cannot approve their own bill. (Creator: ${data.created_by}, Approver: ${user.userId})`
+          `EPC BillFlow Separation of Duties Violation: Bill creator cannot approve their own bill. (Creator: ${bill.created_by}, Approver: ${user.userId})`
         );
       }
-
-      // 3. Mark revision and bill APPROVED
-      await client.query(`UPDATE bill_revisions SET status = $1 WHERE id = $2`, [
-        BillStatus.APPROVED,
-        revisionId,
-      ]);
-
+      await client.query(`UPDATE bill_revisions SET status = $1 WHERE id = $2`, [BillStatus.APPROVED, revisionId]);
       const billRes = await client.query(
         `UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
-        [BillStatus.APPROVED, data.parent_bill_id]
+        [BillStatus.APPROVED, bill.id]
       );
-
-      // 4. Log audit log
       await client.query(
         `INSERT INTO audit_logs (table_name, record_id, action, new_values, user_id)
          VALUES ('bills', $1, 'BILL_APPROVED', $2, $3)`,
-        [data.parent_bill_id, JSON.stringify({ revisionId, status: BillStatus.APPROVED }), user.userId]
+        [bill.id, JSON.stringify({ revisionId, status: BillStatus.APPROVED }), user.userId]
       );
-
-      this.logger.log(`Bill ${data.bill_number} (Rev ${data.revision_number}) approved by ${user.userId}`);
-      return {
-        success: true,
-        bill: billRes.rows[0],
-      };
+      this.logger.log(`Bill ${bill.bill_number} (Rev ${revision.revision_number}) approved by ${user.userId}`);
+      return { success: true, bill: billRes.rows[0] };
     });
   }
 
-  /**
-   * Returns a bill for site corrections
-   * Transitions state to RETURNED and generates editable Revision N+1
-   */
   async returnBill(revisionId: string, returnNote: string, user: { userId: string; companyId: string; role: string }) {
-    await this.assertRevisionAccess(revisionId, user);
     if (!returnNote || returnNote.trim().length === 0) {
       throw new BadRequestException('Mandatory correction note is required when returning a bill');
     }
-
+    const note = returnNote.trim();
     return this.databaseService.withTransaction(async (client) => {
-      const revRes = await client.query(
-        `SELECT br.*, b.id as parent_bill_id, b.bill_number
-         FROM bill_revisions br
-         JOIN bills b ON br.bill_id = b.id
-         WHERE br.id = $1 FOR UPDATE`,
-        [revisionId]
-      );
-      if (revRes.rows.length === 0) {
-        throw new NotFoundException(`Revision ${revisionId} not found`);
-      }
-      const data = revRes.rows[0];
-
-      // Mark current revision as RETURNED
+      const { bill, revision } = await this.lockAndAuthorizeActionableRevision(client, revisionId, user);
       await client.query(
         `UPDATE bill_revisions SET status = $1, correction_note = $2 WHERE id = $3`,
-        [BillStatus.RETURNED, returnNote, revisionId]
+        [BillStatus.RETURNED, note, revisionId]
       );
-
-      // Transition bill status to RETURNED
-      await client.query(`UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`, [
-        BillStatus.RETURNED,
-        data.parent_bill_id,
-      ]);
-
-      // Clone editable Revision N+1
-      const cloneResult = await this.revisionsService.cloneToNextRevision(
-        revisionId,
-        returnNote,
-        user
+      await client.query(
+        `UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`,
+        [BillStatus.RETURNED, bill.id]
       );
-
-      // Add audit log
+      const cloneResult = await this.revisionsService.cloneToNextRevisionInTransaction(
+        client, revisionId, note, user
+      );
       await client.query(
         `INSERT INTO audit_logs (table_name, record_id, action, new_values, user_id)
          VALUES ('bills', $1, 'BILL_RETURNED', $2, $3)`,
-        [
-          data.parent_bill_id,
-          JSON.stringify({
-            returnedRevision: data.revision_number,
-            newRevision: cloneResult.newRevision.revision_number,
-            returnNote,
-          }),
-          user.userId,
-        ]
+        [bill.id, JSON.stringify({
+          returnedRevision: revision.revision_number,
+          newRevision: cloneResult.newRevision.revision_number,
+          returnNote: note,
+        }), user.userId]
       );
-
       return {
         message: 'Bill returned for site correction. Revision N+1 created.',
         returnedRevisionId: revisionId,
@@ -269,43 +266,26 @@ export class ApprovalsService {
     });
   }
 
-  /**
-   * Permanently rejects a bill
-   */
   async rejectBill(revisionId: string, reason: string, user: { userId: string; companyId: string; role: string }) {
-    await this.assertRevisionAccess(revisionId, user);
     if (!reason || reason.trim().length === 0) {
       throw new BadRequestException('Mandatory rejection reason is required');
     }
-
+    const normalizedReason = reason.trim();
     return this.databaseService.withTransaction(async (client) => {
-      const revRes = await client.query(
-        `SELECT br.*, b.id as parent_bill_id
-         FROM bill_revisions br
-         JOIN bills b ON br.bill_id = b.id
-         WHERE br.id = $1 FOR UPDATE`,
-        [revisionId]
+      const { bill } = await this.lockAndAuthorizeActionableRevision(client, revisionId, user);
+      await client.query(
+        `UPDATE bill_revisions SET status = $1 WHERE id = $2`,
+        [BillStatus.REJECTED, revisionId]
       );
-      if (revRes.rows.length === 0) {
-        throw new NotFoundException(`Revision ${revisionId} not found`);
-      }
-      const data = revRes.rows[0];
-
-      await client.query(`UPDATE bill_revisions SET status = $1 WHERE id = $2`, [
-        BillStatus.REJECTED,
-        revisionId,
-      ]);
-      await client.query(`UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`, [
-        BillStatus.REJECTED,
-        data.parent_bill_id,
-      ]);
-
+      await client.query(
+        `UPDATE bills SET status = $1, updated_at = NOW() WHERE id = $2`,
+        [BillStatus.REJECTED, bill.id]
+      );
       await client.query(
         `INSERT INTO audit_logs (table_name, record_id, action, new_values, user_id)
          VALUES ('bills', $1, 'BILL_REJECTED', $2, $3)`,
-        [data.parent_bill_id, JSON.stringify({ reason }), user.userId]
+        [bill.id, JSON.stringify({ reason: normalizedReason, revisionId }), user.userId]
       );
-
       return { success: true, status: BillStatus.REJECTED };
     });
   }

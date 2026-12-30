@@ -52,21 +52,6 @@ export class BillsController {
     return this.billsService.getBillRevisions(id);
   }
 
-  @Post(':id/clone')
-  @Roles(
-    UserRole.SITE_ENGINEER,
-    UserRole.PROJECT_MANAGER,
-    UserRole.HQ_APPROVER,
-    UserRole.COMPANY_ADMIN
-  )
-  async cloneRevision(
-    @Param('id') id: string,
-    @Body('correctionNote') correctionNote: string,
-    @CurrentUser() user: TokenPayload
-  ) {
-    return this.billsService.cloneLatestRevision(id, correctionNote, user);
-  }
-
   @Patch(':id/items/:billItemId')
   @Roles(UserRole.SITE_ENGINEER, UserRole.PROJECT_MANAGER, UserRole.COMPANY_ADMIN)
   async updateBillItemPartRate(
