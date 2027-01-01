@@ -27,7 +27,21 @@ export interface BoqItem {
   contractRate: number; contractQty: number; previousCumulativeQty: number; category: string;
 }
 export interface Measurement { id: string; rowVersion: number; calculatedQty: number; }
-export interface DocumentMeta { id: string; filename: string; url?: string; storageKey?: string; }
+export interface DocumentMeta {
+  id: string;
+  bill_id?: string;
+  bill_revision_id?: string | null;
+  document_type?: string;
+  file_name?: string;
+  file_size?: number;
+  mime_type?: string;
+  storage_key?: string;
+  verification_status?: string;
+  uploaded_by?: string;
+  created_at?: string;
+  filename?: string;
+  storageKey?: string;
+}
 export interface BillSubmitResponse { bill: any; calculationSnapshot?: any; }
 export interface ApprovalItem { id: string; status: string; [key: string]: any; }
 export interface DashboardData {
@@ -187,11 +201,18 @@ export const api = {
   postMeasurement: (billItemId: string, payload: any) => ApiClient.post<Measurement>(`/bill-items/${billItemId}/measurements`, payload),
   patchMeasurement: (billItemId: string, measurementId: string, payload: any) => ApiClient.patch<Measurement>(`/bill-items/${billItemId}/measurements/${measurementId}`, payload),
   deleteMeasurement: (billItemId: string, measurementId: string, rowVersion: number) => ApiClient.delete<any>(`/bill-items/${billItemId}/measurements/${measurementId}?rowVersion=${encodeURIComponent(rowVersion)}`),
-  postDocument: (billId: string, formData: FormData, idempotencyKey?: string) => {
-    if (billId && !formData.get('billId')) formData.append('billId', billId);
+  postDocument: (billId: string, formData: FormData, idempotencyKey: string) => {
+    if (!billId || !isUuid(billId)) {
+      throw new Error('A valid server bill ID is required before uploading documents.');
+    }
+    if (!idempotencyKey || !idempotencyKey.trim()) {
+      throw new Error('A stable document upload idempotency key is required.');
+    }
+    if (!formData.get('billId')) formData.append('billId', billId);
     if (!formData.get('documentType')) formData.append('documentType', 'SITE_PHOTOS');
-    return ApiClient.post<DocumentMeta>('/documents/upload', formData, { 'Idempotency-Key': idempotencyKey || crypto.randomUUID() });
+    return ApiClient.post<DocumentMeta>('/documents/upload', formData, { 'Idempotency-Key': idempotencyKey });
   },
+  getDocumentsForBill: (billId: string) => ApiClient.get<DocumentMeta[]>(`/documents/bill/${billId}`),
   getDocumentSignedUrl: (docId: string) => ApiClient.get<{ downloadUrl: string; expiresInSeconds: number }>(`/documents/${docId}/signed-url`),
   updateDocumentVerification: (docId: string, verificationStatus: string) => ApiClient.patch<any>(`/documents/${docId}/verification`, { verificationStatus }),
   createDraftBill: (payload: any) => ApiClient.post<any>('/bills', payload),

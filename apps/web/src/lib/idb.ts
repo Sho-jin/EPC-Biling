@@ -42,6 +42,11 @@ export interface WizardDraft {
     fileName: string;
     fileSize: number;
     syncStatus: 'LOCAL_ONLY' | 'SYNCING' | 'SYNCED' | 'SYNC_FAILED';
+    /** Stable client-side identity retained across retries and draft reloads. */
+    idempotencyKey?: string;
+    /** Database document UUID returned only after API persistence succeeds. */
+    serverDocumentId?: string;
+    mimeType?: string;
     fileBlob?: Blob;
     storageKey?: string;
   }>;

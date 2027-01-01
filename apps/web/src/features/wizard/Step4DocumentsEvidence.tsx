@@ -4,7 +4,7 @@ import { compressSitePhoto, CompressedImageResult } from '../../lib/image-compre
 import { Camera, CheckCircle2, AlertCircle, RefreshCw, FileText } from 'lucide-react';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
-import { api, ApiClient } from '../../lib/api-client';
+import { api, ApiClient, isUuid } from '../../lib/api-client';
 
 interface Step4Props {
   draft: WizardDraft;
@@ -24,8 +24,31 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [activeDocType, setActiveDocType] = useState('SITE_PHOTOS');
 
-  const shouldCallApi =
-    import.meta.env.MODE === 'test' || Boolean(ApiClient.getToken?.());
+  const shouldCallApi = Boolean(ApiClient.getToken?.());
+
+  const buildFormData = (doc: WizardDraft['documents'][number]) => {
+    if (!doc.fileBlob) {
+      throw new Error('The local file is no longer available. Please select it again.');
+    }
+    const formData = new FormData();
+    formData.append('file', doc.fileBlob, doc.fileName);
+    formData.append('billId', draft.serverBillId || '');
+    formData.append('documentType', doc.documentType);
+    if (draft.serverRevisionId) formData.append('revisionId', draft.serverRevisionId);
+    return formData;
+  };
+
+  const uploadDocument = async (doc: WizardDraft['documents'][number]) => {
+    if (!draft.serverBillId || !isUuid(draft.serverBillId)) {
+      throw new Error('The server bill must be created before documents can be uploaded. Return to the previous step and prepare the bill.');
+    }
+    const idempotencyKey = doc.idempotencyKey || crypto.randomUUID();
+    const saved = await api.postDocument(draft.serverBillId, buildFormData(doc), idempotencyKey);
+    if (!saved?.id || !isUuid(saved.id)) {
+      throw new Error('The server did not return a valid document ID. Retry using the same idempotency key.');
+    }
+    return { serverDocumentId: saved.id, idempotencyKey, storageKey: saved.storage_key };
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -38,44 +61,39 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const compressed: CompressedImageResult = await compressSitePhoto(file);
-        const docId = `doc-${Date.now()}-${i}`;
-        const idempotencyKey = `doc-${activeDocType}-${compressed.file.name}-${compressed.file.size}-${docId}`;
-
-        // Show LOCAL_ONLY -> SYNCING state before upload completes
-        const baseDoc = {
+        const docId = crypto.randomUUID();
+        const baseDoc: WizardDraft['documents'][number] = {
           id: docId,
           documentType: activeDocType,
           fileName: compressed.file.name,
           fileSize: compressed.file.size,
+          mimeType: compressed.file.type || file.type,
+          idempotencyKey: crypto.randomUUID(),
           fileBlob: compressed.file,
+          syncStatus: shouldCallApi ? 'SYNCING' : 'LOCAL_ONLY',
         };
 
-        if (!shouldCallApi) {
-          stagedDocs.push({ ...baseDoc, syncStatus: 'LOCAL_ONLY' });
+        stagedDocs.push(baseDoc);
+        onChange({ documents: [...stagedDocs] });
+
+        if (!shouldCallApi) continue;
+
+        if (!draft.serverBillId || !isUuid(draft.serverBillId)) {
+          const idx = stagedDocs.findIndex((d) => d.id === docId);
+          if (idx >= 0) stagedDocs[idx] = { ...stagedDocs[idx], syncStatus: 'SYNC_FAILED' };
           onChange({ documents: [...stagedDocs] });
           continue;
         }
 
-        stagedDocs.push({ ...baseDoc, syncStatus: 'SYNCING' });
-        onChange({ documents: [...stagedDocs] });
-
-        const formData = new FormData();
-        formData.append('file', compressed.file);
-        formData.append('billId', draft.serverBillId || draft.id || '');
-        formData.append('documentType', activeDocType);
-
         try {
-          await api.postDocument(draft.serverBillId || draft.id || '', formData, idempotencyKey);
+          const result = await uploadDocument(baseDoc);
           const idx = stagedDocs.findIndex((d) => d.id === docId);
-          if (idx >= 0) {
-            stagedDocs[idx] = { ...baseDoc, syncStatus: 'SYNCED' };
-          }
+          if (idx >= 0) stagedDocs[idx] = { ...stagedDocs[idx], ...result, syncStatus: 'SYNCED' };
         } catch {
           const idx = stagedDocs.findIndex((d) => d.id === docId);
-          if (idx >= 0) {
-            stagedDocs[idx] = { ...baseDoc, syncStatus: 'SYNC_FAILED' };
-          }
+          if (idx >= 0) stagedDocs[idx] = { ...stagedDocs[idx], syncStatus: 'SYNC_FAILED' };
         }
+        onChange({ documents: [...stagedDocs] });
       }
 
       onChange({ documents: [...stagedDocs] });
@@ -86,13 +104,16 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
   };
 
   const removeDoc = (id: string) => {
+    const doc = draft.documents.find((item) => item.id === id);
+    // The API has no delete endpoint. Do not hide a persisted server document
+    // by removing only its local draft entry.
+    if (doc?.serverDocumentId || doc?.syncStatus === 'SYNCED') return;
     onChange({ documents: draft.documents.filter((d) => d.id !== id) });
   };
 
   const retryUpload = async (id: string) => {
     const doc = draft.documents.find((d) => d.id === id);
-    if (!doc) return;
-    const idempotencyKey = `doc-${doc.documentType}-${doc.fileName}-${doc.fileSize}-${doc.id}`;
+    if (!doc || doc.serverDocumentId) return;
 
     onChange({
       documents: draft.documents.map((d) =>
@@ -100,16 +121,11 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
       ),
     });
 
-    const formData = new FormData();
-    if (doc.fileBlob) formData.append('file', doc.fileBlob);
-    formData.append('billId', draft.serverBillId || draft.id || '');
-    formData.append('documentType', doc.documentType);
-
     try {
-      await api.postDocument(draft.serverBillId || draft.id || '', formData, idempotencyKey);
+      const result = await uploadDocument(doc);
       onChange({
         documents: draft.documents.map((d) =>
-          d.id === id ? { ...d, syncStatus: 'SYNCED' as const } : d
+          d.id === id ? { ...d, ...result, syncStatus: 'SYNCED' as const } : d
         ),
       });
     } catch {
@@ -151,7 +167,7 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
         <div className="space-y-2">
           {MANDATORY_CHECKLIST.map((item) => {
             const attachedDocs = draft.documents.filter((d) => d.documentType === item.type);
-            const isUploaded = attachedDocs.length > 0;
+            const isUploaded = attachedDocs.some((doc) => doc.syncStatus === 'SYNCED' || (!shouldCallApi && doc.syncStatus === 'LOCAL_ONLY'));
             return (
               <div
                 key={item.type}
@@ -173,7 +189,9 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
                   </div>
                 </div>
                 <div className="flex items-center space-x-2">
-                  <span className="text-[11px] text-slate-500">{attachedDocs.length} attached</span>
+                  <span className="text-[11px] text-slate-500">
+                    {attachedDocs.filter((doc) => doc.syncStatus === 'SYNCED' || (!shouldCallApi && doc.syncStatus === 'LOCAL_ONLY')).length} uploaded · {attachedDocs.length} total
+                  </span>
                   <Button
                     size="sm"
                     variant="outline"
@@ -246,12 +264,14 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
                     </button>
                   </div>
                 )}
-                <button
-                  onClick={() => removeDoc(doc.id)}
-                  className="text-slate-400 hover:text-rose-600 text-xs ml-2"
-                >
-                  Remove
-                </button>
+                {doc.syncStatus !== 'SYNCED' && !doc.serverDocumentId && (
+                  <button
+                    onClick={() => removeDoc(doc.id)}
+                    className="text-slate-400 hover:text-rose-600 text-xs ml-2"
+                  >
+                    Remove
+                  </button>
+                )}
               </div>
             </div>
           ))
