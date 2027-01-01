@@ -55,7 +55,7 @@ function downloadTextAsFile(content: string, filename: string, mimeType: string)
   URL.revokeObjectURL(url);
 }
 
-export const DashboardsView: React.FC = () => {
+export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => void }> = ({ onOpenPayments }) => {
   const { isAuthenticated } = useAuth();
   const [metrics, setMetrics] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(false);
@@ -411,6 +411,9 @@ export const DashboardsView: React.FC = () => {
                                 <FileSpreadsheet className="h-3.5 w-3.5 mr-1 text-emerald-600" />
                                 Excel
                               </Button>
+                              {isAuthenticated && onOpenPayments && (
+                                <Button size="sm" variant="outline" onClick={() => onOpenPayments(bill.billId)} className="h-7 px-2 text-[11px]" title="View payment history and reversals">History</Button>
+                              )}
                               {canPay && (
                                 <Button
                                   size="sm"

@@ -8,6 +8,7 @@ import { ReturnedBillsView } from './features/returned/ReturnedBillsView';
 import { ApprovalQueueView } from './features/hq-review/ApprovalQueueView';
 import { RevisionDiffView } from './features/hq-review/RevisionDiffView';
 import { DashboardsView } from './features/dashboards/DashboardsView';
+import { PaymentsWorkspace } from './features/payments/PaymentsWorkspace';
 import { WizardDraft, saveDraftToIDB } from './lib/idb';
 import { BillType } from '@epc-billflow/shared';
 
@@ -15,6 +16,7 @@ function AppContent() {
   const { user, isAuthenticated, isLoading } = useAuth();
   const [currentTab, setCurrentTab] = useState<NavTab>('wizard');
   const [activeDraft, setActiveDraft] = useState<WizardDraft | null>(null);
+  const [paymentsBillId, setPaymentsBillId] = useState<string | null>(null);
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -125,9 +127,10 @@ function AppContent() {
         )}
         {currentTab === 'approval_queue' && <ApprovalQueueView />}
         {currentTab === 'revision_diff' && <RevisionDiffView />}
+        {currentTab === 'payments' && <PaymentsWorkspace key={paymentsBillId || 'all-payments'} initialBillId={paymentsBillId} />}
         {(currentTab === 'dashboard_hq' ||
           currentTab === 'dashboard_site' ||
-          currentTab === 'dashboard_mgmt') && <DashboardsView />}
+          currentTab === 'dashboard_mgmt') && <DashboardsView onOpenPayments={(billId) => { setPaymentsBillId(billId); setCurrentTab('payments'); }} />}
       </main>
     </div>
   );

@@ -1,7 +1,7 @@
 import React from 'react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '@epc-billflow/shared';
-import { HardHat, FileText, Building2, LayoutDashboard, CheckSquare, RotateCcw, Layers, LogOut } from 'lucide-react';
+import { HardHat, FileText, Building2, LayoutDashboard, CheckSquare, RotateCcw, Layers, LogOut, IndianRupee } from 'lucide-react';
 
 export type NavTab =
   | 'wizard'
@@ -9,6 +9,7 @@ export type NavTab =
   | 'returned'
   | 'approval_queue'
   | 'revision_diff'
+  | 'payments'
   | 'dashboard_site'
   | 'dashboard_hq'
   | 'dashboard_mgmt';
@@ -31,6 +32,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
     { tab: 'returned', label: 'Returned Revisions', icon: <RotateCcw className="h-4 w-4" /> },
     { tab: 'approval_queue', label: 'HQ Approval Queue', icon: <CheckSquare className="h-4 w-4" /> },
     { tab: 'revision_diff', label: 'Revision Diff', icon: <Layers className="h-4 w-4" /> },
+    { tab: 'payments', label: 'Payments', icon: <IndianRupee className="h-4 w-4" /> },
   ];
 
   const handleLogout = async () => {
@@ -80,6 +82,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
           { tab: 'returned' as NavTab, label: 'Returned', icon: <RotateCcw className="h-4 w-4" /> },
           { tab: 'approval_queue' as NavTab, label: 'HQ Queue', icon: <CheckSquare className="h-4 w-4" /> },
           { tab: 'revision_diff' as NavTab, label: 'Diff', icon: <Layers className="h-4 w-4" /> },
+          { tab: 'payments' as NavTab, label: 'Payments', icon: <IndianRupee className="h-4 w-4" /> },
           { tab: dashboardTab, label: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
         ].map((item, index) => (
           <button key={`${item.tab}-${index}`} onClick={() => onSelectTab(item.tab)} className={`flex min-w-0 flex-1 flex-col items-center justify-center py-1 ${currentTab === item.tab || (item.label === 'Dashboard' && isDashboardActive) ? 'font-semibold text-blue-600' : 'text-slate-500'}`}>
