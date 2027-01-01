@@ -10,6 +10,7 @@ import { DocumentsModule } from './modules/documents/documents.module';
 import { RevisionsModule } from './modules/revisions/revisions.module';
 import { ApprovalsModule } from './modules/approvals/approvals.module';
 import { ReportsModule } from './modules/reports/reports.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -25,6 +26,8 @@ import { HealthController } from './health.controller';
     RevisionsModule,
     ApprovalsModule,
     ReportsModule,
+    NotificationsModule,
+    NotificationsModule,
   ],
   controllers: [HealthController],
 })
