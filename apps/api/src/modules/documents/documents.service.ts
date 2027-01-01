@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   InternalServerErrorException,
   NotFoundException,
   Logger,
@@ -10,10 +11,12 @@ import { UserRole } from '@epc-billflow/shared';
 import {
   S3Client,
   PutObjectCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { UploadFile } from '../../types/declarations';
+import { createHash, randomUUID } from 'crypto';
 
 export const MAX_DOCUMENT_SIZE_BYTES = 25 * 1024 * 1024;
 
@@ -162,6 +165,39 @@ export class DocumentsService {
     return originalName;
   }
 
+  private buildUploadFingerprint(
+    billId: string,
+    revisionId: string | null,
+    documentType: string,
+    file: UploadFile,
+  ): string {
+    const fileHash = createHash('sha256').update(file.buffer).digest('hex');
+    const request = JSON.stringify({
+      billId,
+      revisionId: revisionId || null,
+      documentType,
+      fileName: file.originalname,
+      mimeType: file.mimetype,
+      fileSize: file.size,
+      fileHash,
+    });
+    return createHash('sha256').update(request).digest('hex');
+  }
+
+  private buildStorageKey(
+    billId: string,
+    userId: string,
+    idempotencyKey?: string,
+  ): string {
+    if (idempotencyKey) {
+      const stableKey = createHash('sha256')
+        .update(`${userId}:${idempotencyKey}`)
+        .digest('hex');
+      return `bills/${billId}/uploads/${stableKey}`;
+    }
+    return `bills/${billId}/uploads/${randomUUID()}`;
+  }
+
   async uploadDocument(
     billId: string,
     revisionId: string | null,
@@ -172,9 +208,15 @@ export class DocumentsService {
   ) {
     const originalFileName = await this.validateUpload(file, documentType);
     await this.assertBillAccess(billId, user);
-    const client = this.databaseService.getPool();
+
+    const normalizedKey = idempotencyKey?.trim();
+    if (idempotencyKey !== undefined && (!normalizedKey || normalizedKey.length > 128)) {
+      throw new BadRequestException('Idempotency-Key must contain 1 to 128 non-whitespace characters');
+    }
+
+    const pool = this.databaseService.getPool();
     if (revisionId) {
-      const revision = await client.query(
+      const revision = await pool.query(
         `SELECT 1 FROM bill_revisions WHERE id = $1 AND bill_id = $2 LIMIT 1`,
         [revisionId, billId]
       );
@@ -182,68 +224,158 @@ export class DocumentsService {
         throw new NotFoundException('Revision not found for the supplied bill');
       }
     }
-    if (idempotencyKey) {
-      const existing = await client.query(
-        `SELECT response_body FROM idempotency_keys WHERE key = $1 AND user_id = $2`,
-        [idempotencyKey, user.userId]
-      );
-      if (existing.rows.length > 0) {
-        this.logger.log(`Idempotency cache hit on document upload: ${idempotencyKey}`);
-        return existing.rows[0].response_body;
-      }
-    }
 
-    const timestamp = Date.now();
-    const sanitizedFileName = originalFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-180);
-    const storageKey = `bills/${billId}/${timestamp}-${sanitizedFileName}`;
-
-    // Upload to MinIO / S3
-    try {
-      await this.s3Client.send(
-        new PutObjectCommand({
-          Bucket: this.bucketName,
-          Key: storageKey,
-          Body: file.buffer,
-          ContentType: file.mimetype,
-        })
-      );
-    } catch (err) {
-      this.logger.error(`S3 document upload failed for bill ${billId}: ${err}`);
-      throw new InternalServerErrorException(
-        'Document storage is unavailable. The document record was not created.'
-      );
-    }
-
-    // Store record in database
-    const query = `
-      INSERT INTO documents (
-        bill_id, bill_revision_id, document_type, file_name,
-        file_size, mime_type, storage_key, verification_status, uploaded_by
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING', $8)
-      RETURNING *
-    `;
-    const res = await client.query(query, [
+    const requestFingerprint = this.buildUploadFingerprint(
       billId,
       revisionId || null,
       documentType,
-      file.originalname,
-      file.size,
-      file.mimetype,
-      storageKey,
-      user.userId,
-    ]);
-    const savedDoc = res.rows[0];
+      file,
+    );
+    const storageKey = this.buildStorageKey(billId, user.userId, normalizedKey);
+    const sanitizedFileName = originalFileName
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(-180);
+    const finalStorageKey = normalizedKey
+      ? storageKey
+      : `${storageKey}-${sanitizedFileName}`;
 
-    if (idempotencyKey) {
-      await client.query(
-        `INSERT INTO idempotency_keys (key, user_id, endpoint, response_status, response_body)
-         VALUES ($1, $2, '/documents/upload', 201, $3)
-         ON CONFLICT (key) DO NOTHING`,
-        [idempotencyKey, user.userId, JSON.stringify(savedDoc)]
-      );
+    const client = await pool.connect();
+    let objectUploaded = false;
+    let transactionStarted = false;
+    let commitAttempted = false;
+
+    try {
+      await client.query('BEGIN');
+      transactionStarted = true;
+
+      if (normalizedKey) {
+        // The advisory lock serializes all requests using this key, including
+        // requests that arrive before the first request has inserted its row.
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext('documents-upload'), hashtext($1))`,
+          [normalizedKey]
+        );
+
+        const existing = await client.query(
+          `SELECT user_id, endpoint, response_body
+           FROM idempotency_keys
+           WHERE key = $1
+           FOR UPDATE`,
+          [normalizedKey]
+        );
+
+        if (existing.rows.length > 0) {
+          const record = existing.rows[0];
+          if (record.user_id !== user.userId || record.endpoint !== '/documents/upload') {
+            throw new ConflictException('Idempotency-Key has already been used for another request');
+          }
+          const cached = record.response_body;
+          if (!cached || cached.requestFingerprint !== requestFingerprint || !cached.document) {
+            throw new ConflictException(
+              'Idempotency-Key was already used with different upload details. Use a new key.'
+            );
+          }
+          await client.query('COMMIT');
+          transactionStarted = false;
+          return cached.document;
+        }
+      }
+
+      try {
+        await this.s3Client.send(
+          new PutObjectCommand({
+            Bucket: this.bucketName,
+            Key: finalStorageKey,
+            Body: file.buffer,
+            ContentType: file.mimetype,
+            Metadata: {
+              'bill-id': billId,
+              'uploaded-by': user.userId,
+              'request-fingerprint': requestFingerprint,
+            },
+          })
+        );
+        objectUploaded = true;
+      } catch (err) {
+        this.logger.error(`S3 document upload failed for bill ${billId}: ${err}`);
+        throw new InternalServerErrorException(
+          'Document storage is unavailable. The document record was not created.'
+        );
+      }
+
+      const query = `
+        INSERT INTO documents (
+          bill_id, bill_revision_id, document_type, file_name,
+          file_size, mime_type, storage_key, verification_status, uploaded_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING', $8)
+        RETURNING *
+      `;
+      const res = await client.query(query, [
+        billId,
+        revisionId || null,
+        documentType,
+        originalFileName,
+        file.size,
+        file.mimetype,
+        finalStorageKey,
+        user.userId,
+      ]);
+      const savedDoc = res.rows[0];
+      if (!savedDoc) {
+        throw new InternalServerErrorException('Document metadata could not be persisted');
+      }
+
+      if (normalizedKey) {
+        await client.query(
+          `INSERT INTO idempotency_keys
+             (key, user_id, endpoint, response_status, response_body)
+           VALUES ($1, $2, '/documents/upload', 201, $3::jsonb)`,
+          [normalizedKey, user.userId, JSON.stringify({
+            requestFingerprint,
+            document: savedDoc,
+          })]
+        );
+      }
+
+      // A failed COMMIT has an ambiguous outcome: the server may have committed
+      // even if the acknowledgement was lost. Keep the object in that case.
+      commitAttempted = true;
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return savedDoc;
+    } catch (err) {
+      let rollbackConfirmed = false;
+      if (transactionStarted && !commitAttempted) {
+        try {
+          await client.query('ROLLBACK');
+          rollbackConfirmed = true;
+        } catch (rollbackError) {
+          this.logger.error(
+            `Document upload rollback failed for storage key ${finalStorageKey}: ${rollbackError}`
+          );
+        }
+      }
+
+      if (objectUploaded && rollbackConfirmed) {
+        try {
+          await this.s3Client.send(
+            new DeleteObjectCommand({ Bucket: this.bucketName, Key: finalStorageKey })
+          );
+          objectUploaded = false;
+        } catch (cleanupError) {
+          this.logger.error(
+            `ORPHANED_DOCUMENT_OBJECT storageKey=${finalStorageKey} billId=${billId}: ${cleanupError}`
+          );
+        }
+      } else if (objectUploaded && commitAttempted) {
+        this.logger.error(
+          `DOCUMENT_COMMIT_OUTCOME_UNKNOWN storageKey=${finalStorageKey} billId=${billId}; object retained for reconciliation`
+        );
+      }
+      throw err;
+    } finally {
+      client.release();
     }
-
-    return savedDoc;
   }
 
   async updateVerificationStatus(
