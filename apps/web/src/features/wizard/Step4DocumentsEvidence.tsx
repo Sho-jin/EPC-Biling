@@ -197,7 +197,7 @@ export const Step4DocumentsEvidence: React.FC<Step4Props> = ({ draft, onChange }
         data-testid="file-input"
         type="file"
         multiple
-        accept="image/*,application/pdf"
+        accept=".pdf,.jpg,.jpeg,.png,.docx,.xlsx,application/pdf,image/jpeg,image/png,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         onChange={handleFileUpload}
         className="hidden"
       />

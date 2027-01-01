@@ -15,6 +15,32 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { UploadFile } from '../../types/declarations';
 
+export const MAX_DOCUMENT_SIZE_BYTES = 25 * 1024 * 1024;
+
+export const ALLOWED_DOCUMENT_MIME_TYPES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+] as const;
+
+const ALLOWED_DOCUMENT_TYPES = new Set([
+  'MB_SHEET',
+  'SITE_PHOTOS',
+  'TEST_REPORT',
+  'ROYALTY_CLEARANCE',
+  'LABOUR_CESS_DEC',
+]);
+
+const EXTENSION_BY_MIME: Record<(typeof ALLOWED_DOCUMENT_MIME_TYPES)[number], string[]> = {
+  'application/pdf': ['.pdf'],
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/png': ['.png'],
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
+};
+
 @Injectable()
 export class DocumentsService {
   private readonly logger = new Logger(DocumentsService.name);
@@ -73,44 +99,67 @@ export class DocumentsService {
    * per Blueprint FR-DOC-001.
    */
   validateMagicBytes(buffer: Buffer, mimeType: string): boolean {
-    if (!buffer || buffer.length < 4) return false;
+    if (!Buffer.isBuffer(buffer) || buffer.length < 8) return false;
 
-    // PDF magic bytes: %PDF (0x25 0x50 0x44 0x46)
     if (mimeType === 'application/pdf') {
-      return (
-        buffer[0] === 0x25 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x44 &&
-        buffer[3] === 0x46
-      );
+      return buffer.subarray(0, 5).equals(Buffer.from('%PDF-'));
     }
 
-    // JPEG magic bytes: 0xFF 0xD8 0xFF
-    if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
+    if (mimeType === 'image/jpeg') {
       return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
     }
 
-    // PNG magic bytes: 0x89 0x50 0x4E 0x47
     if (mimeType === 'image/png') {
-      return (
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47
-      );
+      return buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
     }
 
-    // ZIP based formats: XLSX, DOCX (PK.. -> 0x50 0x4B 0x03 0x04)
-    if (
-      mimeType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
-      mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
-      mimeType === 'application/zip'
-    ) {
-      return buffer[0] === 0x50 && buffer[1] === 0x4b;
+    // DOCX and XLSX are ZIP containers. Check both the ZIP signature and
+    // format-specific package entries; a generic ZIP file is not accepted.
+    const isZip = buffer[0] === 0x50 && buffer[1] === 0x4b &&
+      (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+    if (!isZip) return false;
+
+    const hasContentTypes = buffer.includes(Buffer.from('[Content_Types].xml'));
+    if (!hasContentTypes) return false;
+
+    if (mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+      return buffer.includes(Buffer.from('word/document.xml'));
     }
 
-    // Allow other safe standard files if within size
-    return true;
+    if (mimeType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+      return buffer.includes(Buffer.from('xl/workbook.xml'));
+    }
+
+    return false;
+  }
+
+  private async validateUpload(file: UploadFile, documentType: string): Promise<string> {
+    if (!ALLOWED_DOCUMENT_TYPES.has(documentType)) {
+      throw new BadRequestException(`Unsupported document type: ${documentType}`);
+    }
+    if (!file || !Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
+      throw new BadRequestException('A non-empty file is required');
+    }
+    if (file.buffer.length > MAX_DOCUMENT_SIZE_BYTES || file.size > MAX_DOCUMENT_SIZE_BYTES) {
+      throw new BadRequestException(`File size exceeds ${MAX_DOCUMENT_SIZE_BYTES} byte limit`);
+    }
+    if (file.size !== file.buffer.length) {
+      throw new BadRequestException('Uploaded file size does not match its content');
+    }
+    if (!(ALLOWED_DOCUMENT_MIME_TYPES as readonly string[]).includes(file.mimetype)) {
+      throw new BadRequestException(`Unsupported file MIME type: ${file.mimetype}`);
+    }
+
+    const mime = file.mimetype as (typeof ALLOWED_DOCUMENT_MIME_TYPES)[number];
+    const originalName = file.originalname || '';
+    const extension = originalName.slice(originalName.lastIndexOf('.')).toLowerCase();
+    if (!EXTENSION_BY_MIME[mime].includes(extension)) {
+      throw new BadRequestException('File extension does not match the declared file type');
+    }
+    if (!this.validateMagicBytes(file.buffer, mime)) {
+      throw new BadRequestException('File content does not match the declared file type');
+    }
+    return originalName;
   }
 
   async uploadDocument(
@@ -121,6 +170,7 @@ export class DocumentsService {
     user: { userId: string; companyId: string; role: string },
     idempotencyKey?: string
   ) {
+    const originalFileName = await this.validateUpload(file, documentType);
     await this.assertBillAccess(billId, user);
     const client = this.databaseService.getPool();
     if (revisionId) {
@@ -143,20 +193,8 @@ export class DocumentsService {
       }
     }
 
-    const maxSize = 25 * 1024 * 1024; // 25 MB
-    if (file.size > maxSize) {
-      throw new BadRequestException(`File size exceeds 25 MB limit (${file.size} bytes)`);
-    }
-
-    const isValidMagic = this.validateMagicBytes(file.buffer, file.mimetype);
-    if (!isValidMagic) {
-      throw new BadRequestException(
-        `Magic-byte verification failed: File content does not match MIME type '${file.mimetype}'`
-      );
-    }
-
     const timestamp = Date.now();
-    const sanitizedFileName = file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
+    const sanitizedFileName = originalFileName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-180);
     const storageKey = `bills/${billId}/${timestamp}-${sanitizedFileName}`;
 
     // Upload to MinIO / S3

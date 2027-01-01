@@ -17,6 +17,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { TokenPayload } from '../auth/auth.service';
 import { UploadFile } from '../../types/declarations';
+import { ALLOWED_DOCUMENT_MIME_TYPES, MAX_DOCUMENT_SIZE_BYTES } from './documents.service';
 
 @Controller('documents')
 @UseGuards(JwtAuthGuard)
@@ -24,7 +25,18 @@ export class DocumentsController {
   constructor(private readonly documentsService: DocumentsService) {}
 
   @Post('upload')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: MAX_DOCUMENT_SIZE_BYTES, files: 1 },
+      fileFilter: (_request, file, callback) => {
+        if (!(ALLOWED_DOCUMENT_MIME_TYPES as readonly string[]).includes(file.mimetype)) {
+          callback(new BadRequestException(`Unsupported file MIME type: ${file.mimetype}`), false);
+          return;
+        }
+        callback(null, true);
+      },
+    })
+  )
   async uploadFile(
     @Body('billId') billId: string,
     @Body('revisionId') revisionId: string,
