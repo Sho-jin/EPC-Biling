@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { DatabaseModule } from './database/database.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { ProjectsModule } from './modules/projects/projects.module';
@@ -15,20 +17,12 @@ import { HealthController } from './health.controller';
 
 @Module({
   imports: [
-    DatabaseModule,
-    AuthModule,
-    ProjectsModule,
-    BoqModule,
-    CalculationsModule,
-    BillsModule,
-    MeasurementsModule,
-    DocumentsModule,
-    RevisionsModule,
-    ApprovalsModule,
-    ReportsModule,
-    NotificationsModule,
-    NotificationsModule,
+    ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 120 }]),
+    DatabaseModule, AuthModule, ProjectsModule, BoqModule, CalculationsModule,
+    BillsModule, MeasurementsModule, DocumentsModule, RevisionsModule,
+    ApprovalsModule, ReportsModule, NotificationsModule,
   ],
   controllers: [HealthController],
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}
