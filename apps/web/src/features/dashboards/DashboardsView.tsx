@@ -1,47 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { api, DashboardData } from '../../lib/api-client';
 import { useAuth } from '../../context/AuthContext';
-import { getDemoBills, saveDemoBills, DemoBillRecord } from '../../lib/demo-data';
+import { UserRole } from '@epc-billflow/shared';
 import { Button } from '../../components/ui/button';
 import { Badge } from '../../components/ui/badge';
 import {
   RefreshCw,
   FileDown,
   FileSpreadsheet,
-  IndianRupee,
   LayoutDashboard,
-  X,
 } from 'lucide-react';
-
-function buildDemoDashboard(): DashboardData {
-  const bills = getDemoBills();
-  const pending = bills.filter((b) =>
-    ['SUBMITTED', 'UNDER_REVIEW', 'RESUBMITTED'].includes(b.status)
-  );
-  const overdue = pending.filter((b) => b.ageingDays > 15);
-  const approved = bills.filter((b) =>
-    ['APPROVED', 'PARTIALLY_PAID', 'PAID', 'READY_FOR_SUBMISSION'].includes(b.status)
-  );
-  const totalCertifiedPayable = approved.reduce((s, b) => s + b.netPayableAmount, 0);
-  const totalPaid = approved.reduce((s, b) => s + (b.paidAmount || 0), 0);
-
-  return {
-    totalBills: bills.length,
-    pendingApprovals: pending.length,
-    overdueBills: overdue.length,
-    approvedBills: approved.length,
-    totalCertifiedPayable,
-    totalPaid,
-    outstandingReceivable: Math.max(0, totalCertifiedPayable - totalPaid),
-    ageingBuckets: {
-      '0-7': pending.filter((b) => b.ageingDays <= 7).length,
-      '8-15': pending.filter((b) => b.ageingDays > 7 && b.ageingDays <= 15).length,
-      '16-30': pending.filter((b) => b.ageingDays > 15 && b.ageingDays <= 30).length,
-      '30+': pending.filter((b) => b.ageingDays > 30).length,
-    },
-    recentBills: bills,
-  };
-}
 
 function downloadTextAsFile(content: string, filename: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
@@ -56,38 +24,33 @@ function downloadTextAsFile(content: string, filename: string, mimeType: string)
 }
 
 export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => void }> = ({ onOpenPayments }) => {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
+  const canManagePayments = [
+    UserRole.ACCOUNTS_EXECUTIVE,
+    UserRole.HQ_APPROVER,
+    UserRole.COMPANY_ADMIN,
+    UserRole.MANAGEMENT,
+  ].includes(user?.role as UserRole);
   const [metrics, setMetrics] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [paymentModalBill, setPaymentModalBill] = useState<DemoBillRecord | null>(null);
-  const [paymentAmount, setPaymentAmount] = useState('');
-  const [paymentMode, setPaymentMode] = useState('RTGS');
-  const [paymentRef, setPaymentRef] = useState('');
-  const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [savingPayment, setSavingPayment] = useState(false);
-  // Keep the same idempotency key for an unchanged payment attempt, including retries
-  // after a timeout or a lost response. A changed payload is a new logical attempt.
-  const [paymentAttempt, setPaymentAttempt] = useState<{
-    billId: string;
-    fingerprint: string;
-    idempotencyKey: string;
-  } | null>(null);
+
 
   const loadMetrics = async () => {
     setLoading(true);
     setNotice(null);
     if (!isAuthenticated) {
-      setMetrics(buildDemoDashboard());
+      setMetrics(null);
+      setNotice('Please sign in to view live dashboard data.');
       setLoading(false);
       return;
     }
     try {
       const data = await api.getDashboard();
       setMetrics(data);
-    } catch {
-      setMetrics(buildDemoDashboard());
-      setNotice('Live API dashboard unreachable — displaying cached/demo metrics.');
+    } catch (err: any) {
+      setMetrics(null);
+      setNotice(err?.message || 'Live dashboard data is currently unavailable. Please retry.');
     } finally {
       setLoading(false);
     }
@@ -142,91 +105,7 @@ export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => voi
     downloadTextAsFile(csvRows, `${String(bill.billNumber).replace(/\//g, '_')}_Sheet.csv`, 'text/csv');
   };
 
-  const handleRecordPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!paymentModalBill) return;
-    const amt = Number(paymentAmount);
-    const remaining = Math.max(0, paymentModalBill.netPayableAmount - (paymentModalBill.paidAmount || 0));
-    if (!amt || amt <= 0) {
-      setPaymentError('Enter a payment amount greater than ₹0.');
-      return;
-    }
-    if (amt > remaining + 0.01) {
-      setPaymentError(`Payment exceeds remaining balance of ₹${remaining.toLocaleString('en-IN')}.`);
-      return;
-    }
 
-    setSavingPayment(true);
-    setPaymentError(null);
-    try {
-      if (isAuthenticated && !paymentModalBill.billId.startsWith('bill-')) {
-        // Freeze an auto-generated reference before constructing the fingerprint so
-        // retries submit exactly the same request body and idempotency key.
-        const referenceNo = paymentRef.trim() || `UTR-${Date.now()}`;
-        if (!paymentRef.trim()) setPaymentRef(referenceNo);
-
-        const fingerprint = JSON.stringify({
-          billId: paymentModalBill.billId,
-          amount: amt,
-          paymentMode,
-          referenceNo,
-        });
-        const idempotencyKey =
-          paymentAttempt?.billId === paymentModalBill.billId &&
-          paymentAttempt.fingerprint === fingerprint
-            ? paymentAttempt.idempotencyKey
-            : crypto.randomUUID();
-
-        setPaymentAttempt({
-          billId: paymentModalBill.billId,
-          fingerprint,
-          idempotencyKey,
-        });
-
-        await api.recordPayment(
-          paymentModalBill.billId,
-          {
-            amount: amt,
-            paymentMode,
-            referenceNo,
-          },
-          idempotencyKey,
-        );
-      } else {
-        const bills = getDemoBills();
-        const updated = bills.map((b) => {
-          if (b.billId !== paymentModalBill.billId) return b;
-          const nextPaid = (b.paidAmount || 0) + amt;
-          const nextStatus = nextPaid >= b.netPayableAmount ? 'PAID' : 'PARTIALLY_PAID';
-          return {
-            ...b,
-            paidAmount: nextPaid,
-            status: nextStatus,
-            payments: [
-              ...(b.payments || []),
-              {
-                id: `pay-${Date.now()}`,
-                amount: amt,
-                paymentMode,
-                referenceNo: paymentRef || `UTR-${Date.now()}`,
-                paymentDate: new Date().toISOString().slice(0, 10),
-              },
-            ],
-          };
-        });
-        saveDemoBills(updated);
-      }
-      setPaymentModalBill(null);
-      setPaymentAmount('');
-      setPaymentRef('');
-      setPaymentAttempt(null);
-      await loadMetrics();
-    } catch (err: any) {
-      setPaymentError(err?.message || 'Failed to record partial payment');
-    } finally {
-      setSavingPayment(false);
-    }
-  };
 
   if (loading && !metrics) {
     return (
@@ -353,10 +232,11 @@ export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => voi
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {recentBills.map((bill) => {
-                      const canPay = [
+                      const canPay = canManagePayments && [
                         'APPROVED',
                         'PARTIALLY_PAID',
                         'READY_FOR_SUBMISSION',
+                        'SUBMITTED_TO_DEPARTMENT',
                         'PAYMENT_PENDING',
                       ].includes(bill.status);
                       return (
@@ -412,20 +292,8 @@ export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => voi
                                 Excel
                               </Button>
                               {isAuthenticated && onOpenPayments && (
-                                <Button size="sm" variant="outline" onClick={() => onOpenPayments(bill.billId)} className="h-7 px-2 text-[11px]" title="View payment history and reversals">History</Button>
-                              )}
-                              {canPay && (
-                                <Button
-                                  size="sm"
-                                  variant="primary"
-                                  onClick={() => {
-                                    setPaymentModalBill(bill);
-                                    setPaymentError(null);
-                                  }}
-                                  className="h-7 px-2 text-[11px]"
-                                >
-                                  <IndianRupee className="h-3.5 w-3.5 mr-0.5" />
-                                  Pay
+                                <Button size="sm" variant="outline" onClick={() => onOpenPayments(bill.billId)} className="h-7 px-2 text-[11px]" title="View payment history and manage payments">
+                                  {canPay ? 'Payments / Pay' : 'Payment history'}
                                 </Button>
                               )}
                             </div>
@@ -441,114 +309,7 @@ export const DashboardsView: React.FC<{ onOpenPayments?: (billId: string) => voi
         </>
       )}
 
-      {/* Partial Payment Recording Modal */}
-      {paymentModalBill && (
-        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
-          <div className="bg-white w-full max-w-md rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
-            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-              <h4 className="text-sm font-bold text-slate-900">
-                Record Partial Payment — {paymentModalBill.billNumber}
-              </h4>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!savingPayment) setPaymentModalBill(null);
-                }}
-                disabled={savingPayment}
-                className="text-slate-400 hover:text-slate-700 disabled:opacity-50"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <form onSubmit={handleRecordPayment} className="p-5 space-y-3 text-xs">
-              <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Net Certified Payable:</span>
-                  <span className="font-mono font-bold">
-                    ₹{paymentModalBill.netPayableAmount.toLocaleString('en-IN')}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Already Paid:</span>
-                  <span className="font-mono text-emerald-700">
-                    ₹{(paymentModalBill.paidAmount || 0).toLocaleString('en-IN')}
-                  </span>
-                </div>
-                <div className="flex justify-between pt-1 border-t border-slate-200 font-bold">
-                  <span>Remaining Balance:</span>
-                  <span className="font-mono text-blue-700">
-                    ₹
-                    {Math.max(
-                      0,
-                      paymentModalBill.netPayableAmount - (paymentModalBill.paidAmount || 0)
-                    ).toLocaleString('en-IN')}
-                  </span>
-                </div>
-              </div>
 
-              {paymentError && (
-                <div className="bg-rose-50 border border-rose-200 text-rose-800 p-2 rounded">
-                  {paymentError}
-                </div>
-              )}
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Amount (₹)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={paymentAmount}
-                  onChange={(e) => setPaymentAmount(e.target.value)}
-                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                  placeholder="e.g. 500000"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Mode</label>
-                  <select
-                    value={paymentMode}
-                    onChange={(e) => setPaymentMode(e.target.value)}
-                    className="w-full border border-slate-300 rounded-lg px-2 py-2 text-xs"
-                  >
-                    <option value="RTGS">RTGS</option>
-                    <option value="NEFT">NEFT</option>
-                    <option value="PFMS">PFMS Treasury</option>
-                    <option value="CHEQUE">Cheque</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">UTR / Reference</label>
-                  <input
-                    type="text"
-                    value={paymentRef}
-                    onChange={(e) => setPaymentRef(e.target.value)}
-                    className="w-full border border-slate-300 rounded-lg px-2 py-2 text-xs"
-                    placeholder="UTR-2026..."
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={savingPayment}
-                  onClick={() => setPaymentModalBill(null)}
-                >
-                  Cancel
-                </Button>
-                <Button type="submit" size="sm" variant="primary" disabled={savingPayment}>
-                  {savingPayment ? 'Saving…' : 'Record Payment'}
-                </Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 };
