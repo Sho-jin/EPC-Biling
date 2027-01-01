@@ -10,6 +10,7 @@ import { DatabaseService } from '../../database/database.service';
 import { BillSequencesService } from './bill-sequences.service';
 import { CalculationsService } from '../calculations/calculations.service';
 import { RevisionsService } from '../revisions/revisions.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { BillStatus, BillType, DeductionRuleInput, UserRole } from '@epc-billflow/shared';
 import Decimal from 'decimal.js';
 import * as ExcelJS from 'exceljs';
@@ -280,7 +281,7 @@ export class BillsService {
 
     const result = await this.databaseService.withTransaction(async (client) => {
       // 2. Fetch bill and revision
-      const bRes = await client.query(`SELECT * FROM bills WHERE id = $1 FOR UPDATE`, [billId]);
+      const bRes = await client.query(`SELECT b.*, p.company_id FROM bills b JOIN projects p ON p.id = b.project_id WHERE b.id = $1 FOR UPDATE OF b`, [billId]);
       if (bRes.rows.length === 0) {
         throw new NotFoundException(`Bill with ID ${billId} not found`);
       }
@@ -390,6 +391,16 @@ export class BillsService {
          VALUES ('bills', $1, 'BILL_SUBMITTED', $2, $3)`,
         [bill.id, JSON.stringify({ netPayable: calcResult.netPayableAmount, status: BillStatus.SUBMITTED }), user?.userId || null]
       );
+      if (user?.userId) {
+        await NotificationsService.enqueueInTransaction(client, {
+          companyId: bill.company_id, projectId: bill.project_id, actorUserId: user.userId,
+          eventType: 'BILL_SUBMITTED', entityType: 'BILL', entityId: bill.id,
+          dedupeKey: `BILL_SUBMITTED:${bill.id}:${revision.id}`,
+          title: `Bill ${bill.bill_number} submitted for review`,
+          message: `Revision ${revision.revision_number} has been submitted for approval.`,
+          actionUrl: `/bills/${bill.id}`,
+        });
+      }
 
       const responsePayload = {
         bill: updatedBill,
@@ -695,6 +706,14 @@ export class BillsService {
         [status, paid.toFixed(2), totals.rows[0].reversed, billId]
       );
       await client.query(`INSERT INTO audit_logs(table_name,record_id,action,new_values,user_id) VALUES('payments',$1,'PAYMENT_RECORDED',$2::jsonb,$3)`,[ins.rows[0].id,JSON.stringify({billId,amount:amount.toFixed(2),paymentMode:mode,referenceNo:reference,paymentDate:date,remarks,idempotencyKey}),user.userId]);
+      await NotificationsService.enqueueInTransaction(client, {
+        companyId: bill.company_id, projectId: bill.project_id, actorUserId: user.userId,
+        eventType: 'PAYMENT_RECORDED', entityType: 'BILL', entityId: billId,
+        dedupeKey: `PAYMENT_RECORDED:${ins.rows[0].id}`,
+        title: `Payment recorded for bill ${bill.bill_number || billId}`,
+        message: `A payment of ₹${amount.toFixed(2)} was recorded (${mode}, reference ${reference}).`,
+        actionUrl: `/payments?billId=${billId}`,
+      });
       return this.buildBillPaymentSummary(client,billId);
     });
   }
@@ -705,7 +724,7 @@ export class BillsService {
     if (!amount.isFinite()||amount.lte(0)||amount.decimalPlaces()>2||!reason) throw new BadRequestException('A positive reversal amount (maximum two decimals) and reason are required');
     if (!idempotencyKey?.trim()||idempotencyKey.length>128) throw new BadRequestException('A valid Idempotency-Key header is required');
     return this.databaseService.withTransaction(async client=>{
-      const b=await client.query(`SELECT b.id,p.company_id FROM bills b JOIN projects p ON p.id=b.project_id WHERE b.id=$1 FOR UPDATE OF b`,[billId]);
+      const b=await client.query(`SELECT b.id,b.project_id,p.company_id FROM bills b JOIN projects p ON p.id=b.project_id WHERE b.id=$1 FOR UPDATE OF b`,[billId]);
       if (!b.rows.length) throw new NotFoundException('Bill not found');
       if (user.role!==UserRole.SYSTEM_ADMIN&&b.rows[0].company_id!==user.companyId) throw new ForbiddenException('Cannot reverse a payment for another company');
       // Use a separate namespace from payment creation while serializing retries globally.
@@ -725,6 +744,14 @@ export class BillsService {
       if(amount.gt(remaining)) throw new BadRequestException(`Reversal exceeds unreversed payment amount (${remaining.toFixed(2)} remaining)`);
       const ins=await client.query(`INSERT INTO payment_reversals(payment_id,amount,reason,reversed_by,idempotency_key) VALUES($1,$2,$3,$4,$5) RETURNING id`,[paymentId,amount.toFixed(2),reason,user.userId,idempotencyKey]);
       await client.query(`INSERT INTO audit_logs(table_name,record_id,action,new_values,user_id) VALUES('payment_reversals',$1,'PAYMENT_REVERSED',$2::jsonb,$3)`,[ins.rows[0].id,JSON.stringify({billId,paymentId,amount:amount.toFixed(2),reason,idempotencyKey}),user.userId]);
+      await NotificationsService.enqueueInTransaction(client, {
+        companyId: b.rows[0].company_id, projectId: b.rows[0].project_id, actorUserId: user.userId,
+        eventType: 'PAYMENT_REVERSED', entityType: 'BILL', entityId: billId,
+        dedupeKey: `PAYMENT_REVERSED:${ins.rows[0].id}`,
+        title: `Payment reversed for bill ${billId}`,
+        message: `A payment reversal of ₹${amount.toFixed(2)} was recorded. Reason: ${reason}`,
+        actionUrl: `/payments?billId=${billId}`,
+      });
       const summary=await this.buildBillPaymentSummary(client,billId), payable=new Decimal(summary.netPayableAmount), paid=new Decimal(summary.totalPaidAmount);
       if (paid.isZero()) {
         // Restore the original state for new ledger entries. Legacy entries have no reliable

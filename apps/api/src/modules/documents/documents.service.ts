@@ -17,6 +17,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { UploadFile } from '../../types/declarations';
 import { createHash, randomUUID } from 'crypto';
+import { NotificationsService } from '../notifications/notifications.service';
 
 export const MAX_DOCUMENT_SIZE_BYTES = 25 * 1024 * 1024;
 
@@ -489,6 +490,15 @@ export class DocumentsService {
           user.userId,
         ],
       );
+      await NotificationsService.enqueueInTransaction(client as any, {
+        companyId: document.company_id, projectId: document.project_id, actorUserId: user.userId,
+        eventType: 'DOCUMENT_VERIFICATION_COMPLETED', entityType: 'DOCUMENT', entityId: document.id,
+        dedupeKey: `DOCUMENT_VERIFICATION_COMPLETED:${document.id}:${verificationStatus}`,
+        title: `Document ${verificationStatus.toLowerCase().replace(/_/g, ' ')}`,
+        message: `${document.file_name} was marked ${verificationStatus.toLowerCase().replace(/_/g, ' ')}.`,
+        actionUrl: `/bills/${document.bill_id}?tab=documents`,
+        includeCreator: true, creatorUserId: document.uploaded_by,
+      });
 
       await client.query('COMMIT');
       return updated.rows[0];

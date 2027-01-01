@@ -89,7 +89,7 @@ describe('ApprovalsService — transaction-safe approval workflow', () => {
     expect(result.success).toBe(true);
     expect(result.bill.status).toBe(BillStatus.APPROVED);
     expect(db.withTransaction).toHaveBeenCalledTimes(1);
-    expect(client.query).toHaveBeenCalledTimes(6);
+    expect(client.query).toHaveBeenCalledTimes(7);
   });
 
   it('prevents a creator from approving their own bill', async () => {
@@ -166,7 +166,7 @@ describe('ApprovalsService — transaction-safe approval workflow', () => {
 
     expect(result.success).toBe(true);
     expect(result.bill.status).toBe(BillStatus.APPROVED);
-    expect(client.query).toHaveBeenCalledTimes(6);
+    expect(client.query).toHaveBeenCalledTimes(7);
   });
 
   it('allows SYSTEM_ADMIN to approve across company boundaries', async () => {
@@ -186,7 +186,7 @@ describe('ApprovalsService — transaction-safe approval workflow', () => {
 
     expect(result.success).toBe(true);
     expect(result.bill.status).toBe(BillStatus.APPROVED);
-    expect(client.query).toHaveBeenCalledTimes(6);
+    expect(client.query).toHaveBeenCalledTimes(7);
   });
 
   // -------------------------------------------------------
@@ -293,7 +293,7 @@ describe('ApprovalsService — transaction-safe approval workflow', () => {
     );
 
     expect(result.status).toBe(BillStatus.REJECTED);
-    expect(client.query).toHaveBeenCalledTimes(6);
+    expect(client.query).toHaveBeenCalledTimes(7);
   });
 
   it('requires a rejection reason', async () => {

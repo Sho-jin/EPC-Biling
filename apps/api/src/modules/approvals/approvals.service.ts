@@ -10,6 +10,7 @@ import { DatabaseService } from '../../database/database.service';
 import { PoolClient } from 'pg';
 import { UserRole } from '@epc-billflow/shared';
 import { RevisionsService } from '../revisions/revisions.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   BillStatus,
   ReviewCommentTargetType,
@@ -226,6 +227,14 @@ export class ApprovalsService {
          VALUES ('bills', $1, 'BILL_APPROVED', $2, $3)`,
         [bill.id, JSON.stringify({ revisionId, status: BillStatus.APPROVED }), user.userId]
       );
+      await NotificationsService.enqueueInTransaction(client, {
+        companyId: bill.company_id, projectId: bill.project_id, actorUserId: user.userId,
+        eventType: 'BILL_APPROVED', entityType: 'BILL', entityId: bill.id,
+        dedupeKey: `BILL_APPROVED:${bill.id}:${revision.id}`,
+        title: `Bill ${bill.bill_number} approved`,
+        message: `Revision ${revision.revision_number} has been approved.`,
+        actionUrl: `/bills/${bill.id}`, includeCreator: true, creatorUserId: bill.created_by,
+      });
       this.logger.log(`Bill ${bill.bill_number} (Rev ${revision.revision_number}) approved by ${user.userId}`);
       return { success: true, bill: billRes.rows[0] };
     });
@@ -258,6 +267,14 @@ export class ApprovalsService {
           returnNote: note,
         }), user.userId]
       );
+      await NotificationsService.enqueueInTransaction(client, {
+        companyId: bill.company_id, projectId: bill.project_id, actorUserId: user.userId,
+        eventType: 'BILL_RETURNED', entityType: 'BILL', entityId: bill.id,
+        dedupeKey: `BILL_RETURNED:${bill.id}:${revision.id}`,
+        title: `Bill ${bill.bill_number} returned for correction`,
+        message: `Revision ${revision.revision_number} was returned. ${note}`,
+        actionUrl: `/bills/${bill.id}`, includeCreator: true, creatorUserId: bill.created_by,
+      });
       return {
         message: 'Bill returned for site correction. Revision N+1 created.',
         returnedRevisionId: revisionId,
@@ -286,6 +303,14 @@ export class ApprovalsService {
          VALUES ('bills', $1, 'BILL_REJECTED', $2, $3)`,
         [bill.id, JSON.stringify({ reason: normalizedReason, revisionId }), user.userId]
       );
+      await NotificationsService.enqueueInTransaction(client, {
+        companyId: bill.company_id, projectId: bill.project_id, actorUserId: user.userId,
+        eventType: 'BILL_REJECTED', entityType: 'BILL', entityId: bill.id,
+        dedupeKey: `BILL_REJECTED:${bill.id}:${revisionId}`,
+        title: `Bill ${bill.bill_number} rejected`,
+        message: `Revision ${revisionId} was rejected. Reason: ${normalizedReason}`,
+        actionUrl: `/bills/${bill.id}`, includeCreator: true, creatorUserId: bill.created_by,
+      });
       return { success: true, status: BillStatus.REJECTED };
     });
   }
