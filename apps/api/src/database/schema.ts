@@ -13,6 +13,7 @@ import {
   primaryKey,
   unique,
   uniqueIndex,
+  index,
   check,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
@@ -349,5 +350,64 @@ export const paymentReversals = pgTable(
     uniqueIndex('payment_reversals_idempotency_key_unique')
       .on(table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`),
+  ]
+);
+
+// 19. Notification Outbox (transactional in-app notification events)
+// Business workflows insert an outbox row in the same transaction as the
+// business change. A worker later materializes recipient notifications.
+export const notificationOutbox = pgTable(
+  'notification_outbox',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    companyId: uuid('company_id').notNull().references(() => companies.id, { onDelete: 'restrict' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    eventType: varchar('event_type', { length: 80 }).notNull(),
+    entityType: varchar('entity_type', { length: 40 }).notNull(),
+    entityId: uuid('entity_id').notNull(),
+    // Includes immutable event facts and recipientUserIds captured at event time.
+    payload: jsonb('payload').notNull().default({}),
+    dedupeKey: varchar('dedupe_key', { length: 180 }).notNull(),
+    status: varchar('status', { length: 20 }).notNull().default('PENDING'),
+    attempts: integer('attempts').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    processedAt: timestamp('processed_at', { withTimezone: true }),
+  },
+  (table) => [
+    unique('notification_outbox_dedupe_key_unique').on(table.dedupeKey),
+    check('notification_outbox_status_check', sql`${table.status} IN ('PENDING', 'PROCESSING', 'PROCESSED', 'FAILED')`),
+    check('notification_outbox_attempts_check', sql`${table.attempts} >= 0`),
+    index('notification_outbox_pending_idx').on(table.status, table.nextAttemptAt, table.createdAt),
+    index('notification_outbox_company_created_idx').on(table.companyId, table.createdAt),
+  ]
+);
+
+// 20. Notifications (durable, per-user in-app inbox)
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    outboxEventId: uuid('outbox_event_id').notNull().references(() => notificationOutbox.id, { onDelete: 'restrict' }),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    companyId: uuid('company_id').notNull().references(() => companies.id, { onDelete: 'restrict' }),
+    projectId: uuid('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    eventType: varchar('event_type', { length: 80 }).notNull(),
+    title: varchar('title', { length: 180 }).notNull(),
+    message: text('message').notNull(),
+    entityType: varchar('entity_type', { length: 40 }).notNull(),
+    entityId: uuid('entity_id').notNull(),
+    actionUrl: varchar('action_url', { length: 500 }),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('notifications_outbox_user_unique').on(table.outboxEventId, table.userId),
+    index('notifications_user_created_idx').on(table.userId, table.createdAt),
+    index('notifications_company_created_idx').on(table.companyId, table.createdAt),
+    index('notifications_project_created_idx').on(table.projectId, table.createdAt),
   ]
 );
