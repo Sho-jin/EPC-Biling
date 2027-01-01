@@ -106,7 +106,11 @@ function AppContent() {
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col pb-20 xl:pb-6 selection:bg-blue-100 selection:text-blue-900">
-      <Navbar currentTab={currentTab} onSelectTab={(tab) => setCurrentTab(tab)} />
+      <Navbar
+        currentTab={currentTab}
+        onSelectTab={(tab) => setCurrentTab(tab)}
+        onOpenBillFromNotification={(billId) => { setPaymentsBillId(billId); setCurrentTab('payments'); }}
+      />
 
       <main className="flex-1 w-full">
         {currentTab === 'wizard' && (

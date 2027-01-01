@@ -2,6 +2,7 @@ import React from 'react';
 import { useAuth } from '../context/AuthContext';
 import { UserRole } from '@epc-billflow/shared';
 import { HardHat, FileText, Building2, LayoutDashboard, CheckSquare, RotateCcw, Layers, LogOut, IndianRupee } from 'lucide-react';
+import { NotificationCenter } from '../features/notifications/NotificationCenter';
 
 export type NavTab =
   | 'wizard'
@@ -14,12 +15,13 @@ export type NavTab =
   | 'dashboard_hq'
   | 'dashboard_mgmt';
 
-interface NavbarProps {
-  currentTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
-}
+  interface NavbarProps {
+    currentTab: NavTab;
+    onSelectTab: (tab: NavTab) => void;
+    onOpenBillFromNotification: (billId: string) => void;
+  }
 
-export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
+export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab, onOpenBillFromNotification }) => {
   const { user, logout } = useAuth();
   const role = user?.role;
   const isHQUser = role === UserRole.HQ_APPROVER || role === UserRole.ACCOUNTS_EXECUTIVE || role === UserRole.COMPANY_ADMIN || role === UserRole.MANAGEMENT || role === UserRole.SYSTEM_ADMIN;
@@ -69,6 +71,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
             <div className="max-w-48 truncate text-xs font-semibold text-white">{user?.fullName}</div>
             <div className="text-[10px] text-slate-400">{user?.role}</div>
           </div>
+          <NotificationCenter onOpenBill={onOpenBillFromNotification} />
           <button type="button" onClick={handleLogout} className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700">
             <LogOut className="h-3.5 w-3.5" /><span>Sign Out</span>
           </button>

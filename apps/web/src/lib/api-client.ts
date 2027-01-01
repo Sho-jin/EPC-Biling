@@ -51,6 +51,26 @@ export interface DashboardData {
   recentBills?: any[]; [key: string]: any;
 }
 
+
+export interface NotificationItem {
+  id: string;
+  event_type: string;
+  title: string;
+  message: string;
+  entity_type?: string | null;
+  entity_id?: string | null;
+  project_id?: string | null;
+  action_url?: string | null;
+  read_at?: string | null;
+  created_at: string;
+}
+
+export interface NotificationListResponse {
+  items: NotificationItem[];
+  limit: number;
+  offset: number;
+}
+
 export class ApiClient {
   private static token: string | null = localStorage.getItem('epc_access_token');
   private static csrfToken: string | null = localStorage.getItem('epc_csrf_token');
@@ -249,4 +269,11 @@ export const api = {
   getRevisionDiff: (revIdA: string, revIdB: string) =>
     ApiClient.get<any[]>(`/approvals/${revIdA}/diff/${revIdB}`),
   getDashboard: () => ApiClient.get<DashboardData>('/reports/dashboard'),
+  getNotifications: (limit = 20, offset = 0, unreadOnly = false) =>
+    ApiClient.get<NotificationListResponse>(`/notifications?limit=${limit}&offset=${offset}&unreadOnly=${unreadOnly}`),
+  getNotificationUnreadCount: () => ApiClient.get<{ count: number }>('/notifications/unread-count'),
+  markNotificationRead: (notificationId: string) =>
+    ApiClient.patch<{ success: boolean; notification: { id: string; read_at: string } }>(`/notifications/${notificationId}/read`, {}),
+  markAllNotificationsRead: () =>
+    ApiClient.patch<{ updated: number }>('/notifications/read-all', {}),
 };
