@@ -64,37 +64,92 @@ export class DocumentsService {
     });
   }
 
-  private async assertBillAccess(
-    billId: string,
-    user: { userId: string; companyId: string; role: string }
-  ) {
-    const client = this.databaseService.getPool();
-    const result = await client.query(
-      `SELECT b.id, b.project_id, p.company_id
-       FROM bills b JOIN projects p ON p.id = b.project_id
-       WHERE b.id = $1 LIMIT 1`,
-      [billId]
-    );
-    if (result.rows.length === 0) throw new NotFoundException('Bill not found');
-    const bill = result.rows[0];
-    if (user.role === UserRole.SYSTEM_ADMIN) return true;
-    if (bill.company_id !== user.companyId) throw new NotFoundException('Bill not found');
-    // HQ Approvers need supporting documents for all bills in their company.
-    if (user.role === UserRole.COMPANY_ADMIN || user.role === UserRole.HQ_APPROVER) return true;
-    const assignment = await client.query(
-      `SELECT 1 FROM project_users WHERE project_id = $1 AND user_id = $2 LIMIT 1`,
-      [bill.project_id, user.userId]
-    );
-    if (assignment.rows.length === 0) throw new NotFoundException('Bill not found');
-    return true;
+  private assertBillRowAccess(
+    bill: { company_id: string; is_assigned: boolean },
+    user: { userId: string; companyId: string; role: string },
+  ): void {
+    if (user.role === UserRole.SYSTEM_ADMIN) return;
+
+    if (bill.company_id !== user.companyId) {
+      throw new NotFoundException('Bill not found');
+    }
+
+    // Company administrators and HQ approvers have company-wide access.
+    // All other company roles, including MANAGEMENT, remain project-scoped.
+    if (
+      user.role === UserRole.COMPANY_ADMIN ||
+      user.role === UserRole.HQ_APPROVER
+    ) {
+      return;
+    }
+
+    if (!bill.is_assigned) {
+      throw new NotFoundException('Bill not found');
+    }
   }
 
-  private async getDocumentBillId(documentId: string): Promise<string> {
+  private async assertBillAccess(
+    billId: string,
+    user: { userId: string; companyId: string; role: string },
+  ): Promise<void> {
     const result = await this.databaseService.getPool().query(
-      `SELECT bill_id FROM documents WHERE id = $1 LIMIT 1`, [documentId]
+      `SELECT b.id, b.project_id, p.company_id,
+              EXISTS (
+                SELECT 1
+                FROM project_users pu
+                WHERE pu.project_id = b.project_id AND pu.user_id = $2
+              ) AS is_assigned
+       FROM bills b
+       JOIN projects p ON p.id = b.project_id
+       WHERE b.id = $1
+       LIMIT 1`,
+      [billId, user.userId],
     );
-    if (result.rows.length === 0) throw new NotFoundException(`Document ${documentId} not found`);
-    return result.rows[0].bill_id;
+
+    if (result.rows.length === 0) throw new NotFoundException('Bill not found');
+    this.assertBillRowAccess(result.rows[0], user);
+  }
+
+  private assertCanVerify(user: { role: string }): void {
+    const verifierRoles = [
+      UserRole.SYSTEM_ADMIN,
+      UserRole.HQ_APPROVER,
+      UserRole.COMPANY_ADMIN,
+      UserRole.MANAGEMENT,
+    ];
+
+    if (!verifierRoles.includes(user.role as UserRole)) {
+      // Do not disclose whether a guessed document ID exists to an unauthorized user.
+      throw new NotFoundException('Document not found');
+    }
+  }
+
+  private async getAuthorizedDocument(
+    documentId: string,
+    user: { userId: string; companyId: string; role: string },
+    lockForUpdate = false,
+  ): Promise<any> {
+    const result = await this.databaseService.getPool().query(
+      `SELECT d.*,
+              b.project_id,
+              p.company_id,
+              EXISTS (
+                SELECT 1
+                FROM project_users pu
+                WHERE pu.project_id = b.project_id AND pu.user_id = $2
+              ) AS is_assigned
+       FROM documents d
+       JOIN bills b ON b.id = d.bill_id
+       JOIN projects p ON p.id = b.project_id
+       WHERE d.id = $1
+       ${lockForUpdate ? 'FOR UPDATE OF d' : ''}`,
+      [documentId, user.userId],
+    );
+
+    if (result.rows.length === 0) throw new NotFoundException('Document not found');
+    const document = result.rows[0];
+    this.assertBillRowAccess(document, user);
+    return document;
   }
 
   /**
@@ -381,44 +436,93 @@ export class DocumentsService {
   async updateVerificationStatus(
     documentId: string,
     verificationStatus: string,
-    user: { userId: string; companyId: string; role: string }
+    user: { userId: string; companyId: string; role: string },
   ) {
-    const billId = await this.getDocumentBillId(documentId);
-    await this.assertBillAccess(billId, user);
-    const allowed = ['PENDING', 'VERIFIED', 'INVALID', 'MISSING', 'REQUIRES_REPLACEMENT'];
+    this.assertCanVerify(user);
+
+    // PENDING is the initial state only. Reviewers may verify or record a
+    // concrete rejection/follow-up outcome, but cannot reset a reviewed file.
+    const allowed = ['VERIFIED', 'INVALID', 'MISSING', 'REQUIRES_REPLACEMENT'];
     if (!allowed.includes(verificationStatus)) {
       throw new BadRequestException(`Invalid verification status: ${verificationStatus}`);
     }
-    const client = this.databaseService.getPool();
-    const res = await client.query(
-      `UPDATE documents
-       SET verification_status = $1, verified_by = $2, verified_at = NOW()
-       WHERE id = $3
-       RETURNING *`,
-      [verificationStatus, user.userId, documentId]
-    );
-    if (res.rows.length === 0) {
-      throw new NotFoundException(`Document ${documentId} not found`);
+
+    const client = await this.databaseService.getPool().connect();
+    try {
+      await client.query('BEGIN');
+      const result = await client.query(
+        `SELECT d.*,
+                b.project_id,
+                p.company_id,
+                EXISTS (
+                  SELECT 1 FROM project_users pu
+                  WHERE pu.project_id = b.project_id AND pu.user_id = $2
+                ) AS is_assigned
+         FROM documents d
+         JOIN bills b ON b.id = d.bill_id
+         JOIN projects p ON p.id = b.project_id
+         WHERE d.id = $1
+         FOR UPDATE OF d`,
+        [documentId, user.userId],
+      );
+
+      if (result.rows.length === 0) throw new NotFoundException('Document not found');
+      const document = result.rows[0];
+      this.assertBillRowAccess(document, user);
+
+      const updated = await client.query(
+        `UPDATE documents
+         SET verification_status = $1, verified_by = $2, verified_at = NOW()
+         WHERE id = $3
+         RETURNING *`,
+        [verificationStatus, user.userId, documentId],
+      );
+
+      await client.query(
+        `INSERT INTO audit_logs
+           (table_name, record_id, action, old_values, new_values, user_id)
+         VALUES ('documents', $1, 'UPDATE', $2::jsonb, $3::jsonb, $4)`,
+        [
+          documentId,
+          JSON.stringify({ verification_status: document.verification_status }),
+          JSON.stringify({ verification_status: verificationStatus }),
+          user.userId,
+        ],
+      );
+
+      await client.query('COMMIT');
+      return updated.rows[0];
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        this.logger.error(`Document verification rollback failed for ${documentId}: ${rollbackError}`);
+      }
+      throw err;
+    } finally {
+      client.release();
     }
-    return res.rows[0];
   }
 
-  async getSignedDownloadUrl(documentId: string, user: { userId: string; companyId: string; role: string }): Promise<string> {
-    const billId = await this.getDocumentBillId(documentId);
-    await this.assertBillAccess(billId, user);
-    const client = this.databaseService.getPool();
-    const res = await client.query(`SELECT * FROM documents WHERE id = $1`, [documentId]);
-    if (res.rows.length === 0) {
-      throw new NotFoundException(`Document ${documentId} not found`);
-    }
-    const doc = res.rows[0];
+  async getSignedDownloadUrl(
+    documentId: string,
+    user: { userId: string; companyId: string; role: string },
+  ): Promise<string> {
+    // Document and parent-bill authorization are evaluated in one joined query.
+    const doc = await this.getAuthorizedDocument(documentId, user);
+    const safeFileName = String(doc.file_name || 'document')
+      .replace(/[\\r\\n"]/g, '_')
+      .slice(0, 180);
 
     try {
       const command = new GetObjectCommand({
         Bucket: this.bucketName,
         Key: doc.storage_key,
+        ResponseContentType: doc.mime_type,
+        ResponseContentDisposition: `attachment; filename="${safeFileName}"`,
+        ResponseCacheControl: 'private, no-store, max-age=0',
       });
-      // 5-minute short-lived pre-signed URL per Blueprint Section 10
+      // Private object; short-lived URL. Never expose the bucket/object key directly.
       return await getSignedUrl(this.s3Client, command, { expiresIn: 300 });
     } catch (err) {
       this.logger.error(`Failed to create signed URL for document ${documentId}: ${err}`);
@@ -426,17 +530,19 @@ export class DocumentsService {
     }
   }
 
-  async listDocumentsForBill(billId: string, user: { userId: string; companyId: string; role: string }) {
+  async listDocumentsForBill(
+    billId: string,
+    user: { userId: string; companyId: string; role: string },
+  ) {
     await this.assertBillAccess(billId, user);
-    const client = this.databaseService.getPool();
-    const res = await client.query(
-      `SELECT d.*, u.full_name as uploaded_by_name
+    const result = await this.databaseService.getPool().query(
+      `SELECT d.*, u.full_name AS uploaded_by_name
        FROM documents d
        JOIN users u ON d.uploaded_by = u.id
        WHERE d.bill_id = $1
        ORDER BY d.created_at DESC`,
-      [billId]
+      [billId],
     );
-    return res.rows;
+    return result.rows;
   }
 }

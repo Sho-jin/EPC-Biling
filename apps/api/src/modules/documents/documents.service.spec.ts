@@ -181,4 +181,37 @@ describe('DocumentsService upload validation and persistence', () => {
     expect(s3Send).toHaveBeenCalledTimes(1);
     expect(s3Send.mock.calls[0][0]).toBeInstanceOf(PutObjectCommand);
   });
+
+  it('allows only designated company verifier roles', () => {
+    const assertCanVerify = (service as any).assertCanVerify.bind(service);
+    expect(() => assertCanVerify({ role: 'HQ_APPROVER' })).not.toThrow();
+    expect(() => assertCanVerify({ role: 'COMPANY_ADMIN' })).not.toThrow();
+    expect(() => assertCanVerify({ role: 'MANAGEMENT' })).not.toThrow();
+    expect(() => assertCanVerify({ role: 'SYSTEM_ADMIN' })).not.toThrow();
+    expect(() => assertCanVerify({ role: 'SITE_ENGINEER' })).toThrow();
+    expect(() => assertCanVerify({ role: 'PROJECT_MANAGER' })).toThrow();
+  });
+
+  it('keeps MANAGEMENT project-scoped while HQ and company admins have company-wide access', () => {
+    const assertAccess = (service as any).assertBillRowAccess.bind(service);
+    const bill = { company_id: 'company-1', is_assigned: false };
+
+    expect(() => assertAccess(bill, { ...user, role: 'MANAGEMENT' }))
+      .toThrow();
+    expect(() => assertAccess(bill, { ...user, role: 'HQ_APPROVER' }))
+      .not.toThrow();
+    expect(() => assertAccess(bill, { ...user, role: 'COMPANY_ADMIN' }))
+      .not.toThrow();
+    expect(() => assertAccess(bill, { ...user, role: 'SYSTEM_ADMIN', companyId: 'other-company' }))
+      .not.toThrow();
+  });
+
+  it('does not expose cross-company bill existence through document scope checks', () => {
+    const assertAccess = (service as any).assertBillRowAccess.bind(service);
+    expect(() => assertAccess(
+      { company_id: 'company-2', is_assigned: true },
+      user,
+    )).toThrow();
+  });
+
 });
